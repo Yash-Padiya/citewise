@@ -41,4 +41,3 @@ def cite(messages: list) -> tuple[str, list[dict], list[str]]:
         return "".join(marks)
 
     return _CITATION.sub(replace, messages[-1].content), sources, unverified
-

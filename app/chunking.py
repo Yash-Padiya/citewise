@@ -32,4 +32,3 @@ def chunk_spans(text: str, size: int = config.CHUNK_SIZE) -> list[tuple[int, int
     if current:
         chunks.append((current[0][0], current[-1][1]))
     return chunks
-
