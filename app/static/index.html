@@ -334,17 +334,26 @@
 
   function renderAnswer(bubble, { answer, sources = [], unverified = [] }) {
     const byNumber = Object.fromEntries(sources.map((s) => [s.n, s]));
-    const withCites = answer
-      .replace(/\[(\d+)\]/g, (m, n) => byNumber[n]
-        ? `<sup class="cite"><a href="${sourceUrl(byNumber[n])}" title="${escapeAttr(byNumber[n].source)}">${n}</a></sup>`
-        : m)
-      .replace(/\[\?\]/g, '<sup class="cite bad"><span title="Unverified citation">?</span></sup>');
+    // Several cited passages of one document get a passage label (old stored sources have no chunk)
+    const cited = {};
+    for (const s of sources) if (s.chunk != null) cited[s.doc_id] = (cited[s.doc_id] || 0) + 1;
+    const passage = (s) => (cited[s.doc_id] > 1 ? `passage ${s.chunk + 1}` : "");
+    const label = (s) => [s.source, passage(s)].filter(Boolean).join(" · ");
+    // Only our [n] / [?] markers: code is skipped (like the server does) and literal ones arrive escaped as \[3\]
+    const withCites = answer.replace(
+      /^[ \t]*(`{3,}|~{3,})[^]*?(?:^[ \t]*\1|(?![^]))|(`+)[^\n]*?\2|(?<!\\)\[(\d+|\?)\]/gm,
+      (m, fence, tick, mark) => {
+        if (!mark) return m;
+        if (mark === "?") return '<sup class="cite bad"><span title="Unverified citation">?</span></sup>';
+        const s = byNumber[mark];
+        return s ? `<sup class="cite"><a href="${sourceUrl(s)}" title="${escapeAttr(label(s))}">${mark}</a></sup>` : m;
+      });
     // LLM output is fed by document content; sanitize before inserting as HTML
     bubble.innerHTML = DOMPurify.sanitize(marked.parse(withCites));
 
     if (unverified.length) {
       bubble.append(el("div", "warn",
-        `⚠ Unverified citation (not among the documents retrieved in this conversation): ${unverified.join("; ")}`));
+        `⚠ Unverified citation (not among the passages retrieved in this conversation): ${unverified.join("; ")}`));
     }
     if (!sources.length) return;
     const box = bubble.appendChild(el("div", "sources"));
@@ -352,11 +361,11 @@
     const list = box.appendChild(el("div", "source-list"));
     for (const s of sources) {
       const card = list.appendChild(el("a", "source"));
-      card.href = sourceUrl(s); // same tab: "← Assistant" returns to this conversation
+      card.href = sourceUrl(s); // same tab: "← Assistant" returns to this conversation; highlights the cited chunk
       card.append(el("span", "num", s.n));
       const body = card.appendChild(el("div"));
       const { title, ...rest } = s.metadata || {};
-      const meta = Object.values(rest).filter(Boolean).slice(0, 2).join(" · ");
+      const meta = [passage(s), ...Object.values(rest).filter(Boolean).slice(0, 2)].filter(Boolean).join(" · ");
       body.append(el("div", "source-name", s.source));
       if (title) body.append(el("div", "source-title", title));
       if (meta) body.append(el("div", "source-meta", meta));
