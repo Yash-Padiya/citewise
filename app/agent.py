@@ -1,6 +1,7 @@
 import asyncio
 import logging
 
+import msgspec
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
@@ -25,26 +26,35 @@ SYSTEM = (
 )
 
 GATE_PROMPT = (
-    f"You are the relevance filter in front of an assistant for this knowledge base: {config.KB_TOPIC}. "
-    "Judge the user's LAST message together with the earlier messages. relevant=true if it is a question or "
-    "request that could be answered from that knowledge base, or a follow-up to an earlier relevant question "
-    "(e.g. 'and for part-time staff?'). relevant=false for greetings, thanks, small talk, coding help, general "
-    "knowledge and anything else outside the knowledge base.\n"
-    'Return JSON only: {"relevant": true} or {"relevant": false}'
+    f"You are the filter in front of an assistant for this knowledge base: {config.KB_TOPIC}. "
+    "Judge the user's LAST message together with the earlier messages and answer two questions.\n"
+    "relevant: true if it is a question or request that could be answered from that knowledge base, or a follow-up "
+    "to an earlier relevant question (e.g. 'and for part-time staff?'); false for greetings, thanks, small talk, "
+    "coding help, general knowledge and anything else outside the knowledge base.\n"
+    "remember: true only if the LAST message reveals durable facts about the user themselves worth keeping for "
+    "future conversations: name, role, team, preferences or goals (e.g. 'Hi, I'm Ayşe from finance'). "
+    "false for ordinary questions, even relevant ones.\n"
+    'Return JSON only, e.g. {"relevant": true, "remember": false}'
 )
 GATE_SCHEMA = {
     "title": "gate",
-    "description": "Is the user's last message about the knowledge base?",
+    "description": "Is the user's last message about the knowledge base, and does it say something about the user?",
     "type": "object",
-    "properties": {"relevant": {"type": "boolean"}},
-    "required": ["relevant"],
+    "properties": {"relevant": {"type": "boolean"}, "remember": {"type": "boolean"}},
+    "required": ["relevant", "remember"],
 }
 OFF_TOPIC = f"I can only answer questions about {config.KB_TOPIC}. Try asking about something in those documents."
 
 
+class GateDecision(msgspec.Struct):
+    relevant: bool
+    remember: bool = False  # a missing answer means nothing to remember: a mem0 write costs several LLM calls
+
+
 class State(MessagesState):
     user_id: str
-    relevant: bool  # gate decision: when False, search/agent/mem0 never run
+    relevant: bool  # gate decision: when False, search and the agent never run
+    memorable: bool  # gate decision: when False, no mem0 write (named apart from the "remember" node)
     memories: str  # long-term facts from mem0 (per user, across threads)
     summary: str  # older turns condensed by compact (per thread)
 
@@ -76,20 +86,30 @@ def _question(state: State) -> str:
 
 # To use a dedicated decision/classifier model instead, only this function's body changes
 async def gate(state: State) -> dict:
-    """Stops off-topic questions before the expensive path (mem0 + search + agent)."""
+    """One small call decides two things: skip the expensive path (search + agent) for off-topic messages,
+    and skip the mem0 write (several LLM calls) for messages that say nothing about the user."""
     recent = [m for m in state["messages"] if m.type in ("human", "ai") and m.content][-5:]
     transcript = "\n".join(f"{m.type}: {m.content[:300]}" for m in recent)
     try:
-        relevant = (await gate_llm.ainvoke([SystemMessage(GATE_PROMPT), HumanMessage(transcript)]))["relevant"]
+        raw = await gate_llm.ainvoke([SystemMessage(GATE_PROMPT), HumanMessage(transcript)])
+        decision = msgspec.convert(raw, GateDecision)  # JSON mode does not enforce the schema
     except Exception:
-        # The gate saves cost, it is not a security control: on failure let the question through
+        # The gate saves cost, it is not a security control: on failure let the question through, skip the write
         log.exception("gate failed; treating the question as relevant")
-        relevant = True
-    return {"relevant": relevant}
+        decision = GateDecision(relevant=True, remember=False)
+    return {"relevant": decision.relevant, "memorable": decision.remember}
 
 
 def reject(state: State) -> dict:
     return {"messages": [AIMessage(OFF_TOPIC)]}
+
+
+def _remember_or_end(state: State) -> str:
+    return "remember" if state.get("memorable") else END
+
+
+def after_agent(state: State) -> str:
+    return "tools" if tools_condition(state) == "tools" else _remember_or_end(state)
 
 
 async def recall(state: State) -> dict:
@@ -116,8 +136,10 @@ def _log_failure(task: asyncio.Task) -> None:
 
 async def remember(state: State) -> dict:
     """A mem0 write takes a few LLM calls, so it runs in the background instead of delaying the answer."""
-    # ponytail: a write still running at shutdown is lost; use a job queue (arq/celery) if that matters
-    task = asyncio.create_task(memory.remember(_question(state), state["messages"][-1].content, state["user_id"]))
+    # ponytail: shutdown waits a few seconds for running writes (main.lifespan), a crash loses them; use a job queue
+    # (arq/celery) if that matters. The task name lets DELETE /memories wait for this user's writes first.
+    write = memory.remember(_question(state), state["messages"][-1].content, state["user_id"])
+    task = asyncio.create_task(write, name=f"remember:{state['user_id']}")
     _background.add(task)
     task.add_done_callback(_log_failure)
     return {}
@@ -146,8 +168,8 @@ async def compact(state: dict) -> dict:
     return {"summary": summary, "messages": [RemoveMessage(id=m.id) for m in old]}
 
 
-# gate -> (off-topic) reject
-#      -> (relevant)  recall -> agent <-> tools -> remember
+# gate -> (off-topic) reject                          -> remember (if memorable)
+#      -> (relevant)  recall -> agent <-> tools -> remember (if memorable)
 builder = StateGraph(State)
 builder.add_node(gate)
 builder.add_node(reject)
@@ -157,9 +179,9 @@ builder.add_node("tools", ToolNode(TOOLS))
 builder.add_node(remember)
 builder.add_edge(START, "gate")
 builder.add_conditional_edges("gate", lambda state: "recall" if state["relevant"] else "reject", ["recall", "reject"])
-builder.add_edge("reject", END)
+builder.add_conditional_edges("reject", _remember_or_end, ["remember", END])
 builder.add_edge("recall", "agent")
-builder.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: "remember"})
+builder.add_conditional_edges("agent", after_agent, ["tools", "remember", END])
 builder.add_edge("tools", "agent")
 builder.add_edge("remember", END)
 # Compiled in main.py: the async checkpointer (AsyncSqliteSaver) is opened at startup
