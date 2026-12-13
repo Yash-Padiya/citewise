@@ -77,3 +77,9 @@ def messages(conversation_id: str) -> list[dict]:
             "SELECT data FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
         ).fetchall()
     return [json.loads(row["data"]) for row in rows]
+
+
+def delete(conversation_id: str) -> None:
+    with _lock, _db:
+        _db.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+        _db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))

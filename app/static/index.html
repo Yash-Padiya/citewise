@@ -6,8 +6,9 @@
 <title>Knowledge Assistant</title>
 <link rel="stylesheet" href="/static/common.css">
 <script src="/static/common.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/4.3.0/marked.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<!-- Vendored, no CDN at runtime: marked 18.4.1, DOMPurify 3.5.1 (see static/vendor/README.md) -->
+<script src="/static/vendor/marked.umd.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
 <style>
   [hidden] { display: none !important; }
 
@@ -35,6 +36,11 @@
   @media (prefers-reduced-motion: reduce) { .conv-spin { animation-duration: 3s; } }
   .conv:hover, .conv[aria-current="true"] { background: var(--border); }
   .conv[aria-current="true"] { font-weight: 600; }
+  .conv-row { display: flex; align-items: center; gap: 2px; }
+  .conv-del { flex: none; width: 28px; height: 28px; border: none; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; opacity: 0; }
+  .conv-row:hover .conv-del, .conv-del:focus-visible { opacity: 1; }
+  .conv-del:hover { background: var(--border); color: var(--error); }
+  @media (hover: none) { .conv-del { opacity: 1; } }
   .list-note { padding: 8px 10px; color: var(--muted); font-size: 13px; }
   .side-foot { display: flex; align-items: center; gap: 8px; padding: 10px; border-top: 1px solid var(--border); }
   .avatar { flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-fg); font-size: 13px; font-weight: 600; line-height: 28px; text-align: center; }
@@ -253,15 +259,34 @@
     if (convs === null) return list.append(el("div", "list-note", "Could not load conversations"));
     if (!convs.length) return list.append(el("div", "list-note", "No conversations yet"));
     for (const c of convs) {
-      const b = list.appendChild(el("button", "conv"));
+      const row = list.appendChild(el("div", "conv-row"));
+      const b = row.appendChild(el("button", "conv"));
       b.type = "button";
       b.append(el("span", "conv-title", c.title || "New chat"));
       b.title = c.title || "New chat";
-      if (pending.has(c.id) || c.pending) b.append(Object.assign(el("span", "conv-spin"), { role: "img", ariaLabel: "Answer in progress" }));
+      const busy = pending.has(c.id) || c.pending;
+      if (busy) b.append(Object.assign(el("span", "conv-spin"), { role: "img", ariaLabel: "Answer in progress" }));
       else if (unread.has(c.id)) b.append(Object.assign(el("span", "conv-unread"), { role: "img", ariaLabel: "New answer" }));
       if (c.id === threadId) b.setAttribute("aria-current", "true");
       b.onclick = () => openConversation(c.id);
+      if (busy) continue; // the server refuses (409) while it is answering
+      const del = row.appendChild(el("button", "conv-del", "×"));
+      Object.assign(del, { type: "button", title: "Delete conversation", ariaLabel: `Delete “${b.title}”` });
+      del.onclick = () => deleteConversation(c.id, b.title);
     }
+  }
+  async function deleteConversation(id, title) {
+    if (!confirm(`Delete “${title}”? This cannot be undone.`)) return;
+    const res = await fetch(`${userUrl()}/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => null);
+    // 404: already gone (deleted in another tab)
+    if (!res || (!res.ok && res.status !== 404)) {
+      alert(res?.status === 409 ? "This conversation is still being answered." : "Could not delete the conversation.");
+      return;
+    }
+    unread.delete(id);
+    convs = (convs || []).filter((c) => c.id !== id);
+    if (id === threadId) newChat();
+    else renderList();
   }
   async function loadList() {
     const asker = user;

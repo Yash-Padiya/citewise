@@ -15,10 +15,11 @@ passage it came from. Citations that don't match a retrieved passage are flagged
   in that conversation; matches become numbered links, anything else is marked `[?]` with a warning.
 - **Source viewer** — each citation opens the full document with the quoted passage highlighted (chunks are exact
   character slices of the original, so highlighting is precise).
-- **Relevance gate** — a cheap yes/no model call stops off-topic questions before search, the agent and memory run;
-  it can be swapped for a dedicated decision model such as Jev or the open-source Clef (see below).
+- **Relevance gate** — one cheap model call stops off-topic questions before search and the agent run, and decides
+  whether the message is worth a (much costlier) memory write; it can be swapped for a dedicated decision model such
+  as Jev or the open-source Clef (see below).
 - **Two memory layers** — per-conversation history with automatic compaction (old turns are summarised in the
-  background), plus long-term per-user memory with mem0 that carries across conversations.
+  background), plus long-term per-user memory with mem0 that carries across conversations. Both can be deleted.
 - **Fully async, non-blocking chats** — several conversations generate in parallel; the sidebar shows pending and
   unread chats; leaving for a source page and coming back resumes where you were, even mid-answer.
 - **Model-agnostic** — the app only knows two aliases, `chat` and `embedding`. Swap providers in `litellm.yaml`
@@ -38,8 +39,8 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 | Long-term memory | [mem0](https://github.com/mem0ai/mem0) | Extracts and merges durable facts about each user |
 | API | [FastAPI](https://fastapi.tiangolo.com) + [msgspec](https://jcristharif.com/msgspec/) | Async endpoints, fast strict validation |
 | Chat history | SQLite | Zero-ops storage for conversations and checkpoints |
-| UI | Plain HTML/CSS/JS + marked + DOMPurify | No build step; sanitised markdown; light/dark theme |
-| Tooling | [uv](https://docs.astral.sh/uv/), [ruff](https://docs.astral.sh/ruff/), Docker Compose | Reproducible env, lint/format, one-command infrastructure |
+| UI | Plain HTML/CSS/JS + [marked](https://marked.js.org) 18 + [DOMPurify](https://github.com/cure53/DOMPurify) 3.5 | No build step, no CDN (both vendored in `app/static/vendor/`); sanitised markdown; light/dark theme |
+| Tooling | [uv](https://docs.astral.sh/uv/), [ruff](https://docs.astral.sh/ruff/), Docker Compose | Reproducible env, lint/format, one-command infrastructure, optional app container |
 
 ## How it works
 
@@ -52,20 +53,24 @@ flowchart LR
     M --> A[agent<br/>chat model]
     A -->|tool call| T[search_docs]
     T -->|passages + artifact| A
-    A -->|final answer| W[remember<br/>mem0, background]
-    W --> C[cite<br/>verify citations]
+    A -->|final answer| C[cite<br/>verify citations]
     C --> UI
+    A -.->|remember?| W[remember<br/>mem0, background]
+    R -.->|remember?| W
     T <--> Q[(Qdrant)]
     A <--> L[[LiteLLM gateway]]
     T <--> L
 ```
 
-1. **Gate** — the gate model sees the last few messages and returns `{"relevant": true|false}`. Off-topic questions
-   get a fixed reply and cost one small call.
+1. **Gate** — the gate model sees the last few messages and returns `{"relevant": true|false, "remember": true|false}`.
+   Off-topic questions get a fixed reply and cost one small call. `remember` is true only when the message says
+   something lasting about the user (name, role, team, preferences, goals).
 2. **Recall** — mem0 returns what it knows about this user (name, role, preferences) for the system prompt.
 3. **Agent ⇄ tools** — the agent calls `search_docs` as often as it needs. The tool sends text to the model and keeps
    the raw hits (source, offsets, score) as a LangChain *artifact* on the tool message.
-4. **Remember** — the question and answer go to mem0 in a background task, so the answer isn't delayed.
+4. **Remember** — only if the gate said `remember`, the question and answer go to mem0 in a background task, so the
+   answer isn't delayed. This also runs after the canned reply: *"Hi, I'm Ayşe from finance"* is off-topic but
+   worth remembering. Pure document questions skip mem0's several LLM calls entirely.
 5. **Cite** — `app/citations.py` matches each `[source]` in the answer against the artifacts still in the thread,
    numbers the matches, and lists the rest as unverified.
 6. **Tidy** — after the response, a background task compacts long histories (keeps the last 2 turns verbatim,
@@ -98,6 +103,24 @@ uv run --env-file .env python -m scripts.ingest data/sample
 ```
 
 Try: *"How many vacation days do new employees get?"* or *"What should I do if my laptop is lost or stolen?"*
+
+### Run the API in Docker too
+
+```bash
+docker compose --profile app up -d --build   # Qdrant + LiteLLM + the app on http://localhost:8000
+docker compose --profile app logs -f app
+docker compose --profile app down            # stop everything (add -v to delete all data)
+```
+
+The `app` service is opt-in (a compose profile), so plain `docker compose up -d` still starts only the
+infrastructure. It is built from the `Dockerfile` (uv, `uv sync --locked --no-dev`, non-root user), reads `.env`,
+reaches Qdrant and LiteLLM by service name, binds `127.0.0.1:8000` and keeps `app.db` and mem0's files in the
+`app_data` volume. Ingest from the host exactly as above. Rebuild with `--build` after changing code.
+
+Every image is pinned (`qdrant/qdrant:v1.20.0`, `ghcr.io/berriai/litellm:v1.113.4`, uv and the Python base in the
+`Dockerfile`), so an update never arrives unannounced. To upgrade LiteLLM, pick a newer `vX.Y.Z` from its
+[releases](https://github.com/BerriAI/litellm/releases), change the tag in `docker-compose.yml` and run
+`docker compose up -d litellm`.
 
 ## Use your own documents
 
@@ -137,14 +160,17 @@ mem0 platform, so there is no mem0 API key.
   through LiteLLM and most Ollama models do.
 - It is told to keep only facts about the user (name, role, preferences, goals), not document content — see
   `custom_instructions` in `app/memory.py`.
-- Writes run in the background after each answer, so a new memory can take a few seconds to show up in
-  `GET /memories/{user}`.
+- A write happens only when the gate marks the message as worth remembering (see below). It runs in the background,
+  so a new memory can take a few seconds to show up in `GET /memories/{user}`.
+- `DELETE /memories/{user}` forgets a user: it deletes their memories and the copies of their recent messages that
+  mem0 keeps in `history.db`. Deleting a conversation does not touch memories; they are per user, not per chat.
 
 ## Using a dedicated decision model (Jev, Clef)
 
 The relevance gate is one small function, `gate()` in `app/agent.py`. By default it asks the `GATE_MODEL` alias for
-`{"relevant": true|false}` in JSON mode, so any chat model in `litellm.yaml` works; pointing `GATE_MODEL` at a
-cheaper, faster alias is the easy way to cut cost.
+`{"relevant": true|false, "remember": true|false}` in JSON mode, so any chat model in `litellm.yaml` works; pointing
+`GATE_MODEL` at a cheaper, faster alias is the easy way to cut cost. The second answer rides on the same call and saves
+a mem0 write (several LLM calls) on every message that says nothing about the user.
 
 Decision models such as [TypeSafe's Jev](https://arize.com/blog/typesafe-jev-llm-judge/) are built for exactly this
 kind of yes/no step: instead of generating text, they return a probability for each answer you define. Their APIs are
@@ -157,15 +183,18 @@ async def gate(state: State) -> dict:
     recent = [m for m in state["messages"] if m.type in ("human", "ai") and m.content][-5:]
     transcript = "\n".join(f"{m.type}: {m.content[:300]}" for m in recent)
     try:
-        scores = await decide(transcript, choices=["relevant", "off-topic"])  # your decision-model client
-        relevant = scores["relevant"] >= 0.5  # tune the threshold on real questions
+        # your decision-model client: P(true) for each yes/no question, in one request
+        scores = await decide(transcript, questions=["relevant", "remember"])
+        relevant = scores["relevant"] >= 0.5  # tune the thresholds on real questions
+        remember = scores["remember"] >= 0.5
     except Exception:
         log.exception("gate failed; treating the question as relevant")
-        relevant = True
-    return {"relevant": relevant}
+        relevant, remember = True, False
+    return {"relevant": relevant, "memorable": remember}
 ```
 
-Keep the fail-open `except`: the gate saves cost, it is not a security control. Nothing else in the graph changes.
+Keep the fail-open `except`: the gate saves cost, it is not a security control. On failure `remember` stays false: a
+missed memory costs little, a write costs several calls. Nothing else in the graph changes.
 Independent benchmarks of decision models are mixed, so compare latency and accuracy on your own questions first.
 
 ### Recommended open-source option: Cloudflare Clef
@@ -184,18 +213,22 @@ docker run --gpus all --shm-size 32g --ipc=host -p 127.0.0.1:30000:30000 \
   lmsysorg/sglang:dev-clef sglang serve --model-path Cloudflare/clef-flash --host 0.0.0.0 --port 30000
 ```
 
-A relevance check is a single true/false (`noul`) question:
+Each gate decision is a true/false (`noul`) question, and both go in the same request:
 
 ```bash
 curl http://localhost:30000/v1/systemone -H 'Content-Type: application/json' -d '{
   "model": "Cloudflare/clef-flash",
-  "state": "human: What is the hotel limit for business travel?",
-  "questions": {"relevant": {"type": "noul",
-    "instructions": "Could this be answered from the Northwind Labs employee handbook, or is it a follow-up to such a question?"}}
+  "state": "human: Hi, I am Ayşe from finance. What is the hotel limit for business travel?",
+  "questions": {
+    "relevant": {"type": "noul",
+      "instructions": "Could this be answered from the Northwind Labs employee handbook, or is it a follow-up to such a question?"},
+    "remember": {"type": "noul",
+      "instructions": "Does the last message reveal durable facts about the user: name, role, team, preferences or goals?"}}
 }'
 ```
 
-Read the probability of `true` for `relevant` from `answers` and compare it with your threshold in `gate()`.
+Read the probability of `true` for `relevant` and `remember` from `answers` and compare them with your thresholds in
+`gate()`.
 Which size: the gate is essentially an out-of-scope check, and in Cloudflare's own (self-reported) Decision Index run
 Clef scored 97.4 on CLINC150+OOS versus 66.8 for Clef-flash. Start with Clef if accuracy matters more than latency,
 and measure both on your own questions.
@@ -228,7 +261,9 @@ Chunk size, top-k and compaction thresholds are constants in `app/config.py`.
 | `GET` | `/users/{user}/conversations` | Conversation list (`pending` while answering) |
 | `GET` | `/users/{user}/conversations/{id}` | Messages with their sources |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent-side state: compaction summary and kept messages |
+| `DELETE` | `/users/{user}/conversations/{id}` | Deletes a conversation: history and agent state (`204`; `404` if not that user's, `409` while answering) |
 | `GET` | `/memories/{user}` | What mem0 remembers about a user |
+| `DELETE` | `/memories/{user}` | Forgets a user: deletes their mem0 memories (`204`) |
 
 ## Project structure
 
@@ -243,11 +278,12 @@ app/
   llm.py          chat and embedding clients for the gateway
   history.py      SQLite chat history for the UI
   config.py       settings from environment variables
-  static/         chat page, source page, shared theme
+  static/         chat page, source page, shared theme; vendor/ holds marked and DOMPurify
 scripts/ingest.py index a folder through POST /ingest
 data/sample/      fictional employee handbook used by the demo
 litellm.yaml      model aliases → providers
-docker-compose.yml Qdrant + LiteLLM
+docker-compose.yml Qdrant + LiteLLM (+ the app with --profile app)
+Dockerfile        the app image (uv, non-root)
 ```
 
 ## Development
@@ -260,9 +296,10 @@ uvx ruff check . && uvx ruff format --check .
 ## Limitations
 
 - **Login is not authentication.** The username only separates chat lists and memory; anyone who knows a name can
-  read that user's chats and memories. Put real auth in front before exposing it beyond localhost.
+  read and delete that user's chats and memories. Put real auth in front before exposing it beyond localhost.
 - **Single process.** In-flight state (`active`, background tasks) lives in memory; run one uvicorn worker.
-- A background mem0 write still running at shutdown is lost.
+- At shutdown, background mem0 writes get 10 seconds to finish; whatever is still running then is dropped (and
+  logged), and a crash loses them too. A job queue (arq, Celery) would make them durable.
 - The regex sentence splitter can break on abbreviations ("Dr. Smith"); swap in pysbd/nltk if that matters.
 - Reasoning models may reject a forced `tool_choice`, so the gate uses JSON mode.
 

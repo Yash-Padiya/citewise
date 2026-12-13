@@ -1,0 +1,18 @@
+# Only pyproject.toml, uv.lock and app/ go into the image; keep secrets and local state out of the build context
+.env
+.env.*
+.git
+.github
+.claude
+.venv
+.ruff_cache
+.pytest_cache
+**/__pycache__
+app.db
+app.db-*
+.mem0
+qdrant_data
+data
+docs
+tests
+scripts

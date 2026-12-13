@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from app import config, history, memory, vectorstore
+from app import agent, config, history, memory, vectorstore
 from app.agent import builder, compact
 from app.citations import cite
 
@@ -87,6 +87,20 @@ async def lifespan(_: FastAPI):
         graph = builder.compile(checkpointer=checkpointer)
         yield
         await asyncio.gather(*tidying.values())  # finish before the connection closes
+    await finish_writes(timeout=10)
+
+
+async def finish_writes(timeout: float) -> None:
+    """Gives background mem0 writes a few seconds to finish at shutdown instead of dropping them silently."""
+    if not agent._background:
+        return
+    _, unfinished = await asyncio.wait(set(agent._background), timeout=timeout)
+    for task in unfinished:
+        task.cancel()
+    if unfinished:
+        log.warning(
+            "shutdown: dropped %d unfinished mem0 write(s): %s", len(unfinished), [t.get_name() for t in unfinished]
+        )
 
 
 app = FastAPI(title="citewise", lifespan=lifespan)
@@ -167,6 +181,24 @@ async def conversation(user_id: str, conversation_id: str) -> Response:
     return to_json(await asyncio.to_thread(history.messages, conversation_id))
 
 
+@app.delete("/users/{user_id}/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(user_id: str, conversation_id: str) -> Response:
+    if await asyncio.to_thread(history.owner, conversation_id) != user_id:
+        raise HTTPException(404, "Conversation not found")
+    if conversation_id in active:
+        raise HTTPException(409, "This conversation is still being answered")
+    active.add(conversation_id)  # a question arriving meanwhile gets 409 instead of racing the delete
+    try:
+        if pending := tidying.get(conversation_id):
+            await pending  # compaction would write the thread back after the delete
+        # Agent state first: if the second step fails the chat is still listed and the delete can be retried
+        await checkpointer.adelete_thread(conversation_id)
+        await asyncio.to_thread(history.delete, conversation_id)
+    finally:
+        active.discard(conversation_id)
+    return Response(status_code=204)
+
+
 @app.get("/users/{user_id}/conversations/{conversation_id}/state")
 async def thread_state(user_id: str, conversation_id: str) -> Response:
     # For watching compaction: the summary plus the messages still in agent state
@@ -188,3 +220,12 @@ async def document(doc_id: uuid.UUID) -> Response:
 @app.get("/memories/{user_id}")
 async def memories(user_id: str) -> Response:
     return to_json(await memory.list_all(user_id))
+
+
+@app.delete("/memories/{user_id}", status_code=204)
+async def forget(user_id: str) -> Response:
+    # A write still running for this user would bring memories back right after the delete
+    writes = [t for t in agent._background if t.get_name() == f"remember:{user_id}"]
+    await asyncio.gather(*writes, return_exceptions=True)
+    await memory.forget(user_id)
+    return Response(status_code=204)

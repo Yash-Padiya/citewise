@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 os.environ.setdefault("MEM0_TELEMETRY", "False")  # mem0 sends usage telemetry by default
@@ -54,3 +55,26 @@ async def remember(question: str, answer: str, user_id: str) -> None:
 
 async def list_all(user_id: str) -> list[dict]:
     return (await _memory().get_all(filters={"user_id": user_id}))["results"]
+
+
+async def forget(user_id: str) -> None:
+    """Deletes what mem0 knows about the user: the memories in Qdrant and mem0's local copies in history.db."""
+    mem = _memory()
+    found = await mem.get_all(filters={"user_id": user_id}, top_k=10_000, show_expired=True)
+    ids = [m["id"] for m in found["results"]]
+    await mem.delete_all(user_id=user_id)
+    await asyncio.to_thread(_purge_local, mem.db, ids, user_id)
+
+
+def _purge_local(db, memory_ids: list[str], user_id: str) -> None:
+    # delete_all only removes vectors: history.db still holds every memory's text in its change log and the user's
+    # last raw messages. ponytail: uses mem0 internals (pinned in uv.lock); change-log rows of memories mem0 itself
+    # merged away earlier have no user id and stay. Delete $MEM0_DIR/history.db for a full wipe (it is only a log).
+    from mem0.memory.main import _build_session_scope  # private: if an upgrade renames it, forget fails, not startup
+
+    with db._lock:
+        db.connection.executemany("DELETE FROM history WHERE memory_id = ?", [(i,) for i in memory_ids])
+        db.connection.execute(
+            "DELETE FROM messages WHERE session_scope = ?", (_build_session_scope({"user_id": user_id}),)
+        )
+        db.connection.commit()

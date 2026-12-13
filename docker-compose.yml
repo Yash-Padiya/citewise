@@ -1,5 +1,6 @@
-# Infrastructure only: the API runs on the host with uv (see README).
-# Both ports are bound to 127.0.0.1, so nothing is reachable from the network.
+# `docker compose up -d` starts the infrastructure only (Qdrant + LiteLLM); the API runs on the host with uv.
+# `docker compose --profile app up -d --build` also runs the API in a container (see README).
+# Every port is bound to 127.0.0.1, so nothing is reachable from the network.
 services:
   qdrant:
     image: qdrant/qdrant:v1.20.0
@@ -10,7 +11,9 @@ services:
       - qdrant_storage:/qdrant/storage
 
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    # Pinned like Qdrant (main-stable moves). To upgrade, pick a newer vX.Y.Z from
+    # https://github.com/BerriAI/litellm/releases, change the tag and `docker compose up -d litellm`.
+    image: ghcr.io/berriai/litellm:v1.113.4
     restart: unless-stopped
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     ports:
@@ -23,5 +26,24 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"  # reach Ollama running on the host (Linux needs this line)
 
+  app:
+    profiles: ["app"]  # opt-in, so the default `up` stays infrastructure-only
+    build: .
+    image: citewise
+    restart: unless-stopped  # also covers a start before Qdrant accepts connections
+    env_file: .env
+    environment:  # these win over .env: inside the network the services are reached by name
+      LITELLM_URL: http://litellm:4000
+      QDRANT_URL: http://qdrant:6333
+      DB_PATH: /data/app.db
+      MEM0_DIR: /data/mem0
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - app_data:/data
+    depends_on: [qdrant, litellm]
+    stop_grace_period: 30s  # shutdown waits up to 10 s for background mem0 writes; the default 10 s would SIGKILL
+
 volumes:
   qdrant_storage:
+  app_data:

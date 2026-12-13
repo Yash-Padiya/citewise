@@ -16,10 +16,11 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
   eşleşenler numaralı linke dönüşür, eşleşmeyenler `[?]` ve uyarıyla gösterilir.
 - **Kaynak görüntüleyici** — her atıf belgenin tamamını açar ve alıntılanan pasajı vurgular (parçalar orijinal metnin
   birebir karakter dilimleri olduğu için vurgu tam yerine oturur).
-- **İlgi kapısı (gate)** — ucuz bir evet/hayır model çağrısı, konu dışı soruları arama, agent ve hafıza çalışmadan
-  durdurur; istenirse Jev ya da açık kaynak Clef gibi özel bir karar modeliyle değiştirilebilir (aşağıya bak).
+- **İlgi kapısı (gate)** — tek bir ucuz model çağrısı, konu dışı soruları arama ve agent çalışmadan durdurur; aynı
+  çağrı mesajın (çok daha pahalı) bir hafıza kaydına değip değmediğine de karar verir. İstenirse Jev ya da açık kaynak
+  Clef gibi özel bir karar modeliyle değiştirilebilir (aşağıya bak).
 - **İki katmanlı hafıza** — sohbet geçmişi otomatik sıkıştırılır (eski turlar arka planda özetlenir); mem0 ile
-  kullanıcı başına uzun vadeli hafıza sohbetler arasında taşınır.
+  kullanıcı başına uzun vadeli hafıza sohbetler arasında taşınır. İkisi de silinebilir.
 - **Tamamen async, birbirini beklemeyen sohbetler** — birden çok sohbet paralel cevaplanır; kenar çubuğu bekleyen ve
   okunmamış sohbetleri gösterir; kaynak sayfasına gidip dönünce, cevap üretilirken bile kaldığın yerden devam edersin.
 - **Modelden bağımsız** — uygulama yalnızca `chat` ve `embedding` takma adlarını bilir. Sağlayıcıyı `litellm.yaml`'da
@@ -39,8 +40,8 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
 | Uzun vadeli hafıza | [mem0](https://github.com/mem0ai/mem0) | Her kullanıcı hakkındaki kalıcı bilgileri çıkarır ve birleştirir |
 | API | [FastAPI](https://fastapi.tiangolo.com) + [msgspec](https://jcristharif.com/msgspec/) | Async uçlar, hızlı ve katı doğrulama |
 | Sohbet geçmişi | SQLite | Sohbetler ve checkpoint'ler için bakım gerektirmeyen depolama |
-| Arayüz | Düz HTML/CSS/JS + marked + DOMPurify | Derleme yok; temizlenmiş markdown; açık/koyu tema |
-| Araçlar | [uv](https://docs.astral.sh/uv/), [ruff](https://docs.astral.sh/ruff/), Docker Compose | Tekrarlanabilir ortam, lint/format, tek komutla altyapı |
+| Arayüz | Düz HTML/CSS/JS + [marked](https://marked.js.org) 18 + [DOMPurify](https://github.com/cure53/DOMPurify) 3.5 | Derleme yok, CDN yok (ikisi de `app/static/vendor/` içinde); temizlenmiş markdown; açık/koyu tema |
+| Araçlar | [uv](https://docs.astral.sh/uv/), [ruff](https://docs.astral.sh/ruff/), Docker Compose | Tekrarlanabilir ortam, lint/format, tek komutla altyapı, isteğe bağlı uygulama konteyneri |
 
 ## Nasıl çalışır
 
@@ -53,20 +54,24 @@ flowchart LR
     M --> A[agent<br/>sohbet modeli]
     A -->|araç çağrısı| T[search_docs]
     T -->|pasajlar + artifact| A
-    A -->|son cevap| W[remember<br/>mem0, arka planda]
-    W --> C[cite<br/>atıf doğrulama]
+    A -->|son cevap| C[cite<br/>atıf doğrulama]
     C --> UI
+    A -.->|remember?| W[remember<br/>mem0, arka planda]
+    R -.->|remember?| W
     T <--> Q[(Qdrant)]
     A <--> L[[LiteLLM gateway]]
     T <--> L
 ```
 
-1. **Gate** — kapı modeli son birkaç mesajı görür ve `{"relevant": true|false}` döner. Konu dışı sorular sabit bir
-   cevap alır ve yalnızca bir küçük çağrıya mal olur.
+1. **Gate** — kapı modeli son birkaç mesajı görür ve `{"relevant": true|false, "remember": true|false}` döner. Konu
+   dışı sorular sabit bir cevap alır ve yalnızca bir küçük çağrıya mal olur. `remember` yalnızca mesaj kullanıcı
+   hakkında kalıcı bir şey söylüyorsa (ad, rol, ekip, tercihler, hedefler) true olur.
 2. **Recall** — mem0 bu kullanıcı hakkında bildiklerini (ad, rol, tercihler) system prompt'a ekler.
 3. **Agent ⇄ araçlar** — agent `search_docs`'u gerektiği kadar çağırır. Araç modele metni gönderir, ham sonuçları
    (kaynak, konum, skor) ise araç mesajında LangChain *artifact*'ı olarak tutar.
-4. **Remember** — soru ve cevap arka planda mem0'a gider, cevap gecikmez.
+4. **Remember** — yalnızca kapı `remember` dediyse soru ve cevap arka planda mem0'a gider, cevap gecikmez. Bu adım
+   sabit cevaptan sonra da çalışır: *"Merhaba, ben finanstan Ayşe"* konu dışıdır ama hatırlamaya değer. Salt belge
+   soruları mem0'ın birkaç LLM çağrısını hiç yapmaz.
 5. **Cite** — `app/citations.py` cevaptaki her `[kaynak]`'ı sohbette duran artifact'larla eşler, eşleşenleri
    numaralandırır, kalanları doğrulanamayan olarak listeler.
 6. **Toparlama** — cevaptan sonra arka plandaki bir görev uzun geçmişi sıkıştırır (son 2 tur aynen kalır, gerisi
@@ -100,6 +105,24 @@ uv run --env-file .env python -m scripts.ingest data/sample
 
 Dene: *"How many vacation days do new employees get?"* ya da Türkçe *"Yeni çalışanlar kaç gün izin alıyor?"* —
 agent kullanıcının dilinde cevap verir.
+
+### API'yi de Docker'da çalıştır
+
+```bash
+docker compose --profile app up -d --build   # Qdrant + LiteLLM + uygulama, http://localhost:8000
+docker compose --profile app logs -f app
+docker compose --profile app down            # hepsini durdur (tüm veriyi silmek için -v ekle)
+```
+
+`app` servisi isteğe bağlıdır (bir compose profili); yani düz `docker compose up -d` hâlâ yalnızca altyapıyı başlatır.
+İmaj `Dockerfile`'dan derlenir (uv, `uv sync --locked --no-dev`, root olmayan kullanıcı); `.env`'i okur, Qdrant ve
+LiteLLM'e servis adıyla ulaşır, `127.0.0.1:8000`'e bağlanır, `app.db`'yi ve mem0 dosyalarını `app_data` volume'ünde
+tutar. Belgeleri yukarıdaki gibi host'tan yükle. Kodu değiştirdikten sonra `--build` ile yeniden derle.
+
+Tüm imajlar sabitlenmiştir (`qdrant/qdrant:v1.20.0`, `ghcr.io/berriai/litellm:v1.113.4`, `Dockerfile`'daki uv ve
+Python tabanı); yani bir güncelleme habersiz gelmez. LiteLLM'i yükseltmek için
+[sürümlerinden](https://github.com/BerriAI/litellm/releases) daha yeni bir `vX.Y.Z` seç, `docker-compose.yml`'daki
+etiketi değiştir ve `docker compose up -d litellm` çalıştır.
 
 ## Kendi belgelerinle kullan
 
@@ -139,14 +162,17 @@ paketini uygulamanın içinde çalıştırır; mem0 API anahtarı gerekmez.
   Anthropic modelleri ve çoğu Ollama modeli destekler.
 - Yalnızca kullanıcıya dair bilgileri (ad, rol, tercihler, hedefler) tutması, belge içeriğini tutmaması söylenir —
   `app/memory.py` içindeki `custom_instructions`'a bak.
-- Kayıtlar her cevaptan sonra arka planda yapılır; yeni bir bilginin `GET /memories/{user}`'da görünmesi birkaç saniye
-  sürebilir.
+- Kayıt yalnızca kapı mesajı hatırlamaya değer bulduğunda yapılır (aşağıya bak). Arka planda çalıştığı için yeni bir
+  bilginin `GET /memories/{user}`'da görünmesi birkaç saniye sürebilir.
+- `DELETE /memories/{user}` bir kullanıcıyı unutur: hafızasını ve mem0'ın `history.db`'de tuttuğu son mesaj
+  kopyalarını siler. Bir sohbeti silmek hafızaya dokunmaz; hafıza sohbet başına değil kullanıcı başınadır.
 
 ## Özel bir karar modeli kullanmak (Jev, Clef)
 
 İlgi kapısı tek bir küçük fonksiyondur: `app/agent.py` içindeki `gate()`. Varsayılan olarak `GATE_MODEL` takma adına
-JSON modunda `{"relevant": true|false}` sorar; yani `litellm.yaml`'daki her sohbet modeli çalışır. Maliyeti düşürmenin
-kolay yolu `GATE_MODEL`'i daha ucuz ve hızlı bir takma ada yönlendirmektir.
+JSON modunda `{"relevant": true|false, "remember": true|false}` sorar; yani `litellm.yaml`'daki her sohbet modeli
+çalışır. Maliyeti düşürmenin kolay yolu `GATE_MODEL`'i daha ucuz ve hızlı bir takma ada yönlendirmektir. İkinci cevap
+aynı çağrıya biner ve kullanıcı hakkında bir şey söylemeyen her mesajda bir mem0 kaydını (birkaç LLM çağrısı) kurtarır.
 
 [TypeSafe'in Jev'i](https://arize.com/blog/typesafe-jev-llm-judge/) gibi karar modelleri tam bu tür evet/hayır
 adımları için yapılmıştır: metin üretmek yerine, senin tanımladığın her cevap için bir olasılık döndürürler. API'leri
@@ -159,16 +185,18 @@ async def gate(state: State) -> dict:
     recent = [m for m in state["messages"] if m.type in ("human", "ai") and m.content][-5:]
     transcript = "\n".join(f"{m.type}: {m.content[:300]}" for m in recent)
     try:
-        scores = await decide(transcript, choices=["relevant", "off-topic"])  # karar modeli istemcin
-        relevant = scores["relevant"] >= 0.5  # eşiği gerçek sorularla ayarla
+        # karar modeli istemcin: her evet/hayır sorusu için P(true), tek istekte
+        scores = await decide(transcript, questions=["relevant", "remember"])
+        relevant = scores["relevant"] >= 0.5  # eşikleri gerçek sorularla ayarla
+        remember = scores["remember"] >= 0.5
     except Exception:
         log.exception("gate failed; treating the question as relevant")
-        relevant = True
-    return {"relevant": relevant}
+        relevant, remember = True, False
+    return {"relevant": relevant, "memorable": remember}
 ```
 
-Hata durumunda soruyu geçiren `except`'i koru: kapı maliyet içindir, güvenlik önlemi değildir. Grafın geri kalanı
-değişmez. Karar modelleriyle ilgili bağımsız karşılaştırmaların sonuçları karışık; geçmeden önce gecikmeyi ve
+Hata durumunda soruyu geçiren `except`'i koru: kapı maliyet içindir, güvenlik önlemi değildir. Hata olursa `remember`
+false kalır: kaçan bir bilgi ucuzdur, bir kayıt birkaç çağrıya mal olur. Grafın geri kalanı değişmez. Karar modelleriyle ilgili bağımsız karşılaştırmaların sonuçları karışık; geçmeden önce gecikmeyi ve
 doğruluğu kendi sorularınla ölç.
 
 ### Önerilen açık kaynak seçenek: Cloudflare Clef
@@ -187,18 +215,21 @@ docker run --gpus all --shm-size 32g --ipc=host -p 127.0.0.1:30000:30000 \
   lmsysorg/sglang:dev-clef sglang serve --model-path Cloudflare/clef-flash --host 0.0.0.0 --port 30000
 ```
 
-İlgi kontrolü tek bir doğru/yanlış (`noul`) sorusudur:
+Kapının her kararı bir doğru/yanlış (`noul`) sorusudur ve ikisi aynı istekte gider:
 
 ```bash
 curl http://localhost:30000/v1/systemone -H 'Content-Type: application/json' -d '{
   "model": "Cloudflare/clef-flash",
-  "state": "human: What is the hotel limit for business travel?",
-  "questions": {"relevant": {"type": "noul",
-    "instructions": "Could this be answered from the Northwind Labs employee handbook, or is it a follow-up to such a question?"}}
+  "state": "human: Hi, I am Ayşe from finance. What is the hotel limit for business travel?",
+  "questions": {
+    "relevant": {"type": "noul",
+      "instructions": "Could this be answered from the Northwind Labs employee handbook, or is it a follow-up to such a question?"},
+    "remember": {"type": "noul",
+      "instructions": "Does the last message reveal durable facts about the user: name, role, team, preferences or goals?"}}
 }'
 ```
 
-`answers` içinden `relevant` için `true` olasılığını oku ve `gate()` içinde eşiğinle karşılaştır.
+`answers` içinden `relevant` ve `remember` için `true` olasılıklarını oku ve `gate()` içinde eşiklerinle karşılaştır.
 Hangi boyut: kapı aslında bir "kapsam dışı mı?" kontrolüdür. Cloudflare'in kendi bildirdiği Decision Index
 ölçümünde CLINC150+OOS'ta Clef 97.4, Clef-flash 66.8 almış. Doğruluk gecikmeden önemliyse Clef ile başla ve ikisini de
 kendi sorularınla ölç.
@@ -231,7 +262,9 @@ Parça boyutu, top-k ve sıkıştırma eşikleri `app/config.py` içinde sabitti
 | `GET` | `/users/{user}/conversations` | Sohbet listesi (cevaplanırken `pending`) |
 | `GET` | `/users/{user}/conversations/{id}` | Kaynaklarıyla birlikte mesajlar |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent tarafındaki state: sıkıştırma özeti ve tutulan mesajlar |
+| `DELETE` | `/users/{user}/conversations/{id}` | Sohbeti siler: geçmiş ve agent state (`204`; o kullanıcının değilse `404`, cevaplanırken `409`) |
 | `GET` | `/memories/{user}` | mem0'ın kullanıcı hakkında hatırladıkları |
+| `DELETE` | `/memories/{user}` | Kullanıcıyı unutur: mem0 hafızasını siler (`204`) |
 
 ## Proje yapısı
 
@@ -246,11 +279,12 @@ app/
   llm.py          gateway için sohbet ve embedding istemcileri
   history.py      arayüz için SQLite sohbet geçmişi
   config.py       ortam değişkenlerinden ayarlar
-  static/         sohbet sayfası, kaynak sayfası, ortak tema
+  static/         sohbet sayfası, kaynak sayfası, ortak tema; vendor/ içinde marked ve DOMPurify
 scripts/ingest.py bir klasörü POST /ingest ile yükler
 data/sample/      demoda kullanılan kurgusal çalışan el kitabı
 litellm.yaml      takma adlar → sağlayıcılar
-docker-compose.yml Qdrant + LiteLLM
+docker-compose.yml Qdrant + LiteLLM (--profile app ile uygulama da)
+Dockerfile        uygulama imajı (uv, root olmayan kullanıcı)
 ```
 
 ## Geliştirme
@@ -263,9 +297,10 @@ uvx ruff check . && uvx ruff format --check .
 ## Sınırlamalar
 
 - **Giriş, kimlik doğrulama değildir.** Kullanıcı adı yalnızca sohbet listesini ve hafızayı ayırır; adı bilen herkes o
-  kullanıcının sohbetlerini ve hafızasını okuyabilir. localhost dışına açmadan önce önüne gerçek bir kimlik doğrulama koy.
+  kullanıcının sohbetlerini ve hafızasını okuyabilir ve silebilir. localhost dışına açmadan önce önüne gerçek bir kimlik doğrulama koy.
 - **Tek süreç.** Devam eden işlerin durumu (`active`, arka plan görevleri) bellekte; tek uvicorn worker'ı çalıştır.
-- Kapanış anında hâlâ süren bir mem0 yazımı kaybolur.
+- Kapanışta arka plandaki mem0 kayıtlarına bitmeleri için 10 saniye verilir; o zaman hâlâ sürenler bırakılır (ve
+  loglanır), bir çökme de onları kaybettirir. Bir iş kuyruğu (arq, Celery) onları kalıcı yapar.
 - Regex cümle bölücü kısaltmalarda ("Dr. Smith") yanlış bölebilir; önemliyse pysbd/nltk kullan.
 - Akıl yürüten (reasoning) modeller zorunlu `tool_choice`'u reddedebildiği için kapı JSON modu kullanır.
 
