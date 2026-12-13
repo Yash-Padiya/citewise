@@ -8,6 +8,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from app import config, memory, vectorstore
+from app.citations import passage_id
 from app.llm import chat, gate_chat
 
 log = logging.getLogger(__name__)
@@ -17,9 +18,9 @@ SYSTEM = (
     "search it with the search_docs tool first; search again with different queries if the first results "
     "are not enough. Base the answer only on the passages you found, and say so when they don't contain the "
     "answer. Reply in the user's language.\n\n"
-    "Citation rule: right after each fact, write the name of the source it came from in square brackets, "
-    "EXACTLY as it appears on the 'Source:' line of the search results, e.g. [leave-policy.md]. "
-    "Do not shorten it or add a prefix; use separate brackets for separate sources. "
+    "Citation rule: right after each fact, write the id of the passage it came from in square brackets, "
+    "EXACTLY as it appears on that passage's 'Source:' line in the search results, including the #number, "
+    "e.g. [leave-policy.md#3]. Do not shorten it or add a prefix; use separate brackets for separate passages. "
     "Do not use square brackets for anything else."
 )
 
@@ -55,7 +56,7 @@ async def search_docs(query: str) -> tuple[str, list[dict]]:
     Use it for every question that needs facts from the documents."""
     hits = await vectorstore.search(query)
     content = "\n\n---\n\n".join(
-        f"Source: [{h['source']}]\n" + ", ".join(f"{k}: {v}" for k, v in h["metadata"].items()) + f"\n{h['text']}"
+        f"Source: [{passage_id(h)}]\n" + ", ".join(f"{k}: {v}" for k, v in h["metadata"].items()) + f"\n{h['text']}"
         for h in hits
     )
     return content or "No results.", hits

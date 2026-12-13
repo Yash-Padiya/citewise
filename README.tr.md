@@ -12,9 +12,10 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
 
 - **Agentic arama** — LangGraph agent'ı aramaya gerek olup olmadığına, hangi sorguyla ve kaç kez arayacağına kendisi
   karar verir.
-- **Doğrulanan atıflar** — cevaptaki her `[kaynak]`, o sohbette aracın gerçekten getirdiği pasajlarla karşılaştırılır;
-  eşleşenler numaralı linke dönüşür, eşleşmeyenler `[?]` ve uyarıyla gösterilir.
-- **Kaynak görüntüleyici** — her atıf belgenin tamamını açar ve alıntılanan pasajı vurgular (parçalar orijinal metnin
+- **Pasaj düzeyinde doğrulanan atıflar** — agent kullandığı pasajı tam olarak gösterir (`[leave-policy.md#3]`) ve her
+  atıf, o sohbette aracın gerçekten getirdiği pasajlarla karşılaştırılır; eşleşenler numaralı linke dönüşür,
+  getirilmemiş bir şeye yapılan atıflar `[?]` ve uyarıyla gösterilir.
+- **Kaynak görüntüleyici** — her atıf belgenin tamamını açar ve atıf yapılan pasajı vurgular (parçalar orijinal metnin
   birebir karakter dilimleri olduğu için vurgu tam yerine oturur).
 - **İlgi kapısı (gate)** — ucuz bir evet/hayır model çağrısı, konu dışı soruları arama, agent ve hafıza çalışmadan
   durdurur; istenirse Jev ya da açık kaynak Clef gibi özel bir karar modeliyle değiştirilebilir (aşağıya bak).
@@ -64,15 +65,21 @@ flowchart LR
 1. **Gate** — kapı modeli son birkaç mesajı görür ve `{"relevant": true|false}` döner. Konu dışı sorular sabit bir
    cevap alır ve yalnızca bir küçük çağrıya mal olur.
 2. **Recall** — mem0 bu kullanıcı hakkında bildiklerini (ad, rol, tercihler) system prompt'a ekler.
-3. **Agent ⇄ araçlar** — agent `search_docs`'u gerektiği kadar çağırır. Araç modele metni gönderir, ham sonuçları
-   (kaynak, konum, skor) ise araç mesajında LangChain *artifact*'ı olarak tutar.
+3. **Agent ⇄ araçlar** — agent `search_docs`'u gerektiği kadar çağırır. Araç modele her pasajı bir
+   `Source: [leave-policy.md#3]` satırıyla (kaynak adı + parça numarası) gönderir, ham sonuçları (kaynak, parça,
+   konum, skor) ise araç mesajında LangChain *artifact*'ı olarak tutar.
 4. **Remember** — soru ve cevap arka planda mem0'a gider, cevap gecikmez.
-5. **Cite** — `app/citations.py` cevaptaki her `[kaynak]`'ı sohbette duran artifact'larla eşler, eşleşenleri
-   numaralandırır, kalanları doğrulanamayan olarak listeler.
+5. **Cite** — `app/citations.py` cevaptaki her atfı sohbette duran artifact'larla eşler: `[kaynak#n]` gerçekten
+   getirilmiş bir parça olmalıdır; belge düzeyindeki `[kaynak]` o belgenin getirilen en yüksek skorlu parçasına düşer.
+   Atıf yapılan her parça kendi numarasını (ve kaynak kartını) alır, böylece her işaret kendi pasajını vurgular.
+   Eşleme büyük/küçük harfe, `Source:`/`Kaynak:` önekine, sondaki noktaya ve `[a.md#1; b.md#2]` listelerine
+   toleranslıdır. Atıfa benzeyen (dosya uzantısı, yol, `#n` eki ya da önek içeren) ama hiçbir şeyle eşleşmeyen köşeli
+   parantezler `[?]` olarak gösterilir ve doğrulanamayan olarak listelenir; diğer köşeli parantezli metinler, kod ve
+   onay kutuları olduğu gibi kalır.
 6. **Toparlama** — cevaptan sonra arka plandaki bir görev uzun geçmişi sıkıştırır (son 2 tur aynen kalır, gerisi
    özetlenir) ve eski checkpoint'leri siler. Aynı sohbete gelen yeni soru bunun bitmesini bekler.
 
-Bu, *atıf yapılan belgenin gerçekten getirildiğini* doğrular; her cümlenin o belgede geçtiğini değil. Cümle
+Bu, *atıf yapılan pasajın gerçekten getirildiğini* doğrular; her cümlenin o pasajdan çıktığını değil. Cümle
 düzeyinde kontrol (NLI ya da LLM-hakem) doğal bir sonraki adım.
 
 ## Hızlı başlangıç
