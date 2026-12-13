@@ -12,10 +12,10 @@ os.environ.setdefault("LITELLM_MASTER_KEY", "test")
 os.environ["DB_PATH"] = os.path.join(_tmp, "app.db")
 os.environ["MEM0_DIR"] = os.path.join(_tmp, "mem0")
 
-import pytest  # noqa: E402
-from qdrant_client import AsyncQdrantClient  # noqa: E402
+import pytest
+from qdrant_client import AsyncQdrantClient
 
-from app import config, vectorstore  # noqa: E402
+from app import config, vectorstore
 
 
 def fake_vector(text: str) -> list[float]:
