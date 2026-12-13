@@ -192,3 +192,27 @@ async def test_reattach_when_not_running(client, llm):
     history.start("interrupted", "ada", "Lost?")
     evs = events((await client.get("/users/ada/conversations/interrupted/stream")).text)
     assert [e for e, _ in evs] == ["error"]
+
+
+async def test_failed_tool_step_does_not_break_the_conversation(client, llm, monkeypatch):
+    async def search_down(query, k=4):
+        raise RuntimeError("qdrant is down")
+
+    monkeypatch.setattr(vectorstore, "search", search_down)
+    llm.replies = [search_call("vacation days"), search_call("leave", id="call-2")]
+    body = question()
+    evs = events((await client.post("/ask/stream", json=body)).text)
+    assert evs[-1] == ("error", {"detail": "Could not generate an answer"})
+    assert history.messages(body["thread_id"])[-1]["answer"] == main.FAILED["answer"]
+    assert (await client.post("/ask", json=question(thread_id=body["thread_id"]))).status_code == 502
+
+    # The checkpoint now ends with a tool call that has no result. LangGraph starts the next question from the top,
+    # after it; without the fix the provider (FakeChat, like OpenAI) rejects the history on every later question.
+    state = await main.graph.aget_state({"configurable": {"thread_id": body["thread_id"]}})
+    assert any(m.type == "ai" and m.tool_calls for m in state.values["messages"])
+    llm.replies = [AIMessage("Sorry, search was down earlier. 20 days [leave-policy.md].")]
+    monkeypatch.setattr(vectorstore, "search", lambda query, k=4: asyncio.sleep(0, [HIT]))
+    res = await client.post("/ask", json=question("Try again", body["thread_id"]))
+    assert res.status_code == 200
+    sent = llm.seen[-1]
+    assert [m.type for m in sent].count("tool") == 2  # one synthetic error result per failed attempt

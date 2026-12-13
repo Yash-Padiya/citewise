@@ -1,7 +1,7 @@
 import asyncio
 import logging
 
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -93,13 +93,29 @@ async def recall(state: State) -> dict:
     return {"memories": await memory.recall(_question(state), state["user_id"])}
 
 
+def _answer_dangling_calls(messages: list) -> list:
+    """A run that failed in the tools step leaves tool calls without results in the checkpoint, and a new question
+    on that thread starts from the top after them. Providers reject such a history (OpenAI-compatible APIs return
+    400), which would break the conversation for good, so each unanswered call gets an error result here."""
+    answered = {m.tool_call_id for m in messages if m.type == "tool"}
+    fixed = []
+    for m in messages:
+        fixed.append(m)
+        for call in getattr(m, "tool_calls", None) or []:
+            if call["id"] not in answered:
+                fixed.append(ToolMessage("Error: this search failed and returned nothing.", tool_call_id=call["id"]))
+    return fixed
+
+
 async def call_model(state: State) -> dict:
     parts = [SYSTEM]
     if state.get("memories"):
         parts.append(f"What you remember about the user:\n{state['memories']}")
     if state.get("summary"):
         parts.append(f"Summary of the earlier conversation:\n{state['summary']}")
-    return {"messages": [await agent_llm.ainvoke([SystemMessage("\n\n".join(parts)), *state["messages"]])]}
+    messages = _answer_dangling_calls(state["messages"])  # only what the LLM sees; the checkpoint is left as is
+    # ainvoke still streams token by token when the graph runs with stream_mode="messages" (POST /ask/stream)
+    return {"messages": [await agent_llm.ainvoke([SystemMessage("\n\n".join(parts)), *messages])]}
 
 
 _background: set[asyncio.Task] = set()  # unreferenced tasks can be garbage-collected mid-flight
