@@ -203,6 +203,53 @@ Hangi boyut: kapı aslında bir "kapsam dışı mı?" kontrolüdür. Cloudflare'
 ölçümünde CLINC150+OOS'ta Clef 97.4, Clef-flash 66.8 almış. Doğruluk gecikmeden önemliyse Clef ile başla ve ikisini de
 kendi sorularınla ölç.
 
+## Değerlendirme
+
+`scripts/eval.py`, çalışan uygulamayı cevabı bilinen sorulardan oluşan bir altın sete (golden set) karşı puanlar;
+böylece bir değişikliği elle seçilmiş birkaç soruyla değil, sayılarla değerlendirirsin. `data/eval/sample.jsonl` örnek
+el kitabını kapsar: yedi belgenin hepsine yayılan 28 konuyla ilgili soru (bazıları iki belge gerektirir, bazıları
+belgelerdeki kelimeleri kullanmaz, beşi Türkçe) ve 6 konu dışı soru.
+
+```bash
+uv run --env-file .env python -m scripts.eval data/eval/sample.jsonl                    # arama + cevaplar
+uv run --env-file .env python -m scripts.eval data/eval/sample.jsonl --retrieval-only   # yalnızca /search, LLM maliyeti yok
+uv run --env-file .env python -m scripts.eval data/eval/sample.jsonl --k 8 --out results.json
+```
+
+Her soru için bir satır ve bir özet yazar; `--out` her cevabı, atfı ve puanı JSON olarak kaydeder. Her soru `eval`
+kullanıcısıyla (`--user`) yeni bir sohbette çalışır; böylece kendi sohbet listene ve hafızana karışmaz.
+
+| Metrik | Kaynak | Anlamı |
+| --- | --- | --- |
+| hit@k | `/search` | İlk k sonuçta beklenen belgelerden en az birinin bulunduğu soruların oranı |
+| MRR | `/search` | Beklenen ilk belgenin 1/sırasının ortalaması (1.0 = hep ilk sırada) |
+| recall@k | `/search` | Beklenen belgelerden ilk k sonuçta bulunanların oranı (iki belgeli sorularda önemli) |
+| kapı doğruluğu | `/ask` | Kapının doğru karar verdiği soruların oranı; konu dışı precision ve recall, gerçek soruları mı engellediğini yoksa sohbeti mi geçirdiğini gösterir |
+| bilgi recall | `/ask` | `answer_contains` bilgilerinden cevapta geçenlerin oranı (büyük/küçük harf duyarsız; `a\|b` ikisinden birini kabul eder) |
+| atıf precision / recall | `/ask` | Atıf yapılan belgelerden beklenenlerin / beklenen belgelerden atıf yapılanların oranı |
+| doğrulanmamış | `/ask` | Getirilen hiçbir pasajla eşleşmeyen en az bir atıf içeren cevapların oranı |
+| gecikme p50 / p95 | `/ask` | Uçtan uca cevap süresi |
+
+Kapının engellediği konuyla ilgili bir soru, bilgi ve atıf açısından ıskalanmış sayılır. Düşük puanlar çalışmayı
+başarısız saymaz (çıkış kodu 1, isteklerin başarısız olduğu anlamına gelir); CI için `--min-hit-rate`,
+`--min-fact-recall` ve `--min-gate-accuracy` eşiğin altında çıkış kodunu 3 yapar.
+
+Sayılar sohbet ve embedding modeline bağlıdır, yani bir benchmark değildir: aynı altın sette kurulumları
+karşılaştırmak için kullan — parça boyutu ve `TOP_K` (`app/config.py`; parçalamayı değiştirince yeniden yükle), başka
+bir embedding modeli ya da sorgu öneki, daha ucuz bir `GATE_MODEL` ya da kapıda bir karar modeli, yeniden yazılmış bir
+system prompt. Yalnızca arama çalıştırmaları hızlı ve ücretsizdir; aramayı önce bunlarla ayarla. Bilgi eşleştirme
+basit bir alt dize kontrolüdür ve farklı ifade edilmiş doğru bir cevap ıskalanmış sayılabilir; bir düşüşe güvenmeden
+önce başarısız satırları oku.
+
+Kendi belgelerin için aynı alanlarla, her satırda bir soru olan bir JSONL dosyası yaz (`notes` isteğe bağlı):
+
+```json
+{"id": "izin-1", "question": "Yeni çalışanlar kaç gün izin alıyor?", "relevant": true, "sources": ["leave-policy.md"], "answer_contains": ["22"]}
+{"id": "konu-disi-1", "question": "Bahar hakkında bir haiku yaz.", "relevant": false}
+```
+
+`sources`, yüklendikleri şekliyle kaynak adlarıdır (göreli yollar).
+
 ## Ayarlar
 
 | Değişken | Varsayılan | Amaç |
@@ -248,7 +295,9 @@ app/
   config.py       ortam değişkenlerinden ayarlar
   static/         sohbet sayfası, kaynak sayfası, ortak tema
 scripts/ingest.py bir klasörü POST /ingest ile yükler
+scripts/eval.py   arama ve cevapları bir altın sete karşı puanlar
 data/sample/      demoda kullanılan kurgusal çalışan el kitabı
+data/eval/        örnek el kitabı için altın set soruları
 litellm.yaml      takma adlar → sağlayıcılar
 docker-compose.yml Qdrant + LiteLLM
 ```
