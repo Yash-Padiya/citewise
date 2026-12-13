@@ -1,5 +1,7 @@
 # citewise
 
+[![CI](https://github.com/mustafacavusoglu/citewise/actions/workflows/ci.yml/badge.svg)](https://github.com/mustafacavusoglu/citewise/actions/workflows/ci.yml)
+
 **An agentic RAG template that cites its sources — and checks them.**
 Drop in any documents, ask questions in a ChatGPT-style UI, and get answers where every claim links to the exact
 passage it came from. Citations that don't match a retrieved passage are flagged instead of shown as fact.
@@ -28,9 +30,12 @@ passage it came from. Citations that don't match a retrieved passage are flagged
   background), plus long-term per-user memory with mem0 that carries across conversations. Both can be deleted.
 - **Fully async, non-blocking chats** — several conversations generate in parallel; the sidebar shows pending and
   unread chats; leaving for a source page and coming back resumes where you were, even mid-answer.
-- **Model-agnostic** — the app only knows two aliases, `chat` and `embedding` (plus an optional `rerank`). Swap providers in `litellm.yaml`
-  (DeepSeek, OpenAI, Anthropic, Gemini, local Ollama, …) without touching code.
-- **Small and readable** — under 1,000 lines of Python, no frontend build step, `msgspec` instead of pydantic for the API.
+- **Model-agnostic** — the app only knows two aliases, `chat` and `embedding` (plus an optional `rerank`). Swap
+  providers in `litellm.yaml` (DeepSeek, OpenAI, Anthropic, Gemini, local Ollama, …) without touching code.
+- **Measurable** — a golden-set evaluation script scores retrieval, the gate, answers and citations, so changes to
+  chunking, models or prompts can be compared by numbers.
+- **Small and readable** — about 1,000 lines of Python in `app/`, no frontend build step, `msgspec` instead of
+  pydantic for the API.
 
 ## Tech stack
 
@@ -87,6 +92,9 @@ flowchart LR
 6. **Tidy** — after the response, a background task compacts long histories (keeps the last 2 turns verbatim,
    summarises the rest) and prunes old checkpoints. A new question on the same chat waits for it.
 
+This verifies *that a cited passage was really retrieved*, not that each sentence is entailed by it; claim-level
+checking (an NLI or LLM-judge pass) is a natural next step.
+
 **Retrieval.** Each chunk has two vectors: a dense embedding (meaning) and a sparse lexical vector (exact words).
 The sparse side needs no model: words are case- and accent-folded (`İzin`, `izin` and `IZIN` match, `sirket` finds
 `şirket`), hashed to indices and weighted BM25-style, and Qdrant applies IDF over the collection. A search runs both
@@ -99,9 +107,6 @@ queries, the agent's answer token by token, and finally the same JSON `POST /ask
 HTTP connection: if the browser goes away (a source page, a reload) the answer is still finished, saved and tidied, and
 `GET /users/{user}/conversations/{id}/stream` re-attaches to it, replaying the events so far and then following live.
 `POST /ask` runs the same task and only waits for the result.
-
-This verifies *that a cited passage was really retrieved*, not that each sentence is entailed by it; claim-level
-checking (an NLI or LLM-judge pass) is a natural next step.
 
 ## Quickstart
 
@@ -179,9 +184,11 @@ Every image is pinned (`qdrant/qdrant:v1.20.0`, `ghcr.io/berriai/litellm:v1.113.
 If you change the embedding model, set `EMBED_DIM` to its vector size, set `EMBED_QUERY_PREFIX` (empty for models
 that don't use an instruction prefix), and re-ingest.
 
-**Upgrading from a version without hybrid search:** the chunk collection now has named dense and sparse vectors. The
-API refuses to start on an old collection (or one with a different `EMBED_DIM`) and says so. Set `COLLECTION` to a new
-name and re-ingest, or start empty with `docker compose down -v`, which also deletes mem0's memories.
+**Upgrading from an earlier version:** the chunk collection now has named dense and sparse vectors and each chunk
+stores its position (`chunk`), which passage-level citations use. The API refuses to start on an old collection (or
+one with a different `EMBED_DIM`) and says so. Set `COLLECTION` to a new name and re-ingest, or start empty with
+`docker compose down -v`, which also deletes mem0's memories. Stored chats keep rendering; their citations stay
+document-level. `.env.example` lists the new optional settings (`EMBED_BATCH`, `RERANK_MODEL`, `COLLECTION`).
 
 ## Long-term memory (mem0)
 
@@ -384,6 +391,7 @@ data/eval/        golden questions for the sample handbook
 litellm.yaml      model aliases → providers
 docker-compose.yml Qdrant + LiteLLM (+ the app with --profile app)
 Dockerfile        the app image (uv, non-root)
+tests/            pytest suite (no external services)
 ```
 
 ## Development
@@ -393,6 +401,10 @@ uv run pytest                      # no LiteLLM/Ollama/Qdrant needed
 uvx ruff check . && uvx ruff format --check .
 ```
 
+The tests run Qdrant in-process (`:memory:`) with hashed bag-of-words embeddings and fake chat models, and cover
+chunking, citations, hybrid search, ingestion (including PDF/DOCX), the gate's routing, streaming and re-attach, and
+the delete endpoints. GitHub Actions (`.github/workflows/ci.yml`) runs ruff, the tests and a Docker build on every push.
+
 ## Limitations
 
 - **Login is not authentication.** The username only separates chat lists and memory; anyone who knows a name can
@@ -401,6 +413,8 @@ uvx ruff check . && uvx ruff format --check .
   memory; run one uvicorn worker.
 - At shutdown, background mem0 writes get 10 seconds to finish; whatever is still running then is dropped (and
   logged), and a crash loses them too. A job queue (arq, Celery) would make them durable.
+- Code blocks are skipped when checking citations only if they are fenced (` ``` `/`~~~`) or inline; 4-space indented
+  code is checked like text.
 - The regex sentence splitter can break on abbreviations ("Dr. Smith"); swap in pysbd/nltk if that matters.
 - Lexical matching has no stemming: inflected forms (Turkish suffixes, English plurals) only match via the dense vector.
 - PDF extraction is text-only: no OCR, and multi-column layouts or tables can come out in a jumbled order.

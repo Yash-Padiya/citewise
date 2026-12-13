@@ -1,5 +1,7 @@
 # citewise
 
+[![CI](https://github.com/mustafacavusoglu/citewise/actions/workflows/ci.yml/badge.svg)](https://github.com/mustafacavusoglu/citewise/actions/workflows/ci.yml)
+
 **Kaynağını gösteren ve atıflarını doğrulayan agentic RAG şablonu.**
 İstediğin belgeleri yükle, ChatGPT benzeri arayüzden soru sor; her bilginin hangi pasajdan geldiğini gösteren
 cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi gösterilmez, işaretlenir.
@@ -29,9 +31,12 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
   kullanıcı başına uzun vadeli hafıza sohbetler arasında taşınır. İkisi de silinebilir.
 - **Tamamen async, birbirini beklemeyen sohbetler** — birden çok sohbet paralel cevaplanır; kenar çubuğu bekleyen ve
   okunmamış sohbetleri gösterir; kaynak sayfasına gidip dönünce, cevap üretilirken bile kaldığın yerden devam edersin.
-- **Modelden bağımsız** — uygulama yalnızca `chat` ve `embedding` takma adlarını (bir de isteğe bağlı `rerank`'i) bilir. Sağlayıcıyı `litellm.yaml`'da
-  değiştirirsin (DeepSeek, OpenAI, Anthropic, Gemini, yerel Ollama…), kod değişmez.
-- **Küçük ve okunur** — 1.000 satırdan az Python, frontend derleme adımı yok, API'de pydantic yerine `msgspec`.
+- **Modelden bağımsız** — uygulama yalnızca `chat` ve `embedding` takma adlarını (bir de isteğe bağlı `rerank`'i)
+  bilir. Sağlayıcıyı `litellm.yaml`'da değiştirirsin (DeepSeek, OpenAI, Anthropic, Gemini, yerel Ollama…), kod değişmez.
+- **Ölçülebilir** — altın sete dayalı bir değerlendirme script'i aramayı, kapıyı, cevapları ve atıfları puanlar;
+  parçalama, model ya da prompt değişiklikleri sayılarla karşılaştırılır.
+- **Küçük ve okunur** — `app/` içinde yaklaşık 1.000 satır Python, frontend derleme adımı yok, API'de pydantic
+  yerine `msgspec`.
 
 ## Kullanılan teknolojiler
 
@@ -89,6 +94,9 @@ flowchart LR
 6. **Toparlama** — cevaptan sonra arka plandaki bir görev uzun geçmişi sıkıştırır (son 2 tur aynen kalır, gerisi
    özetlenir) ve eski checkpoint'leri siler. Aynı sohbete gelen yeni soru bunun bitmesini bekler.
 
+Bu, *atıf yapılan pasajın gerçekten getirildiğini* doğrular; her cümlenin o pasajdan çıktığını değil. Cümle
+düzeyinde kontrol (NLI ya da LLM-hakem) doğal bir sonraki adım.
+
 **Arama.** Her parçanın iki vektörü var: anlamı taşıyan bir dense embedding ve birebir kelimeleri taşıyan sparse
 (sözcüksel) bir vektör. Sparse taraf model istemez: kelimeler büyük/küçük harf ve aksanlardan arındırılır (`İzin`,
 `izin` ve `IZIN` eşleşir, `sirket` de `şirket`'i bulur), indekslere hash'lenir ve BM25 tarzı ağırlıklandırılır; IDF'yi
@@ -102,9 +110,6 @@ arama sorguları, agent'ın cevabı token token ve en sonda `POST /ask`'in dönd
 bağlı değildir: tarayıcı ayrılsa da (kaynak sayfası, sayfa yenileme) cevap yine tamamlanır, kaydedilir ve toparlanır;
 `GET /users/{user}/conversations/{id}/stream` ona yeniden bağlanır, o ana kadarki olayları tekrar oynatır ve canlı
 izlemeye devam eder. `POST /ask` aynı görevi çalıştırır, yalnızca sonucu bekler.
-
-Bu, *atıf yapılan pasajın gerçekten getirildiğini* doğrular; her cümlenin o pasajdan çıktığını değil. Cümle
-düzeyinde kontrol (NLI ya da LLM-hakem) doğal bir sonraki adım.
 
 ## Hızlı başlangıç
 
@@ -183,9 +188,12 @@ etiketi değiştir ve `docker compose up -d litellm` çalıştır.
 Embedding modelini değiştirirsen `EMBED_DIM`'i yeni vektör boyutuna, `EMBED_QUERY_PREFIX`'i de modele göre ayarla
 (talimat öneki kullanmayan modellerde boş bırak) ve belgeleri yeniden yükle.
 
-**Hibrit aramadan önceki bir sürümden geçiyorsan:** parça koleksiyonunda artık adlandırılmış dense ve sparse vektörler
-var. API eski bir koleksiyonla (ya da `EMBED_DIM`'i farklı olanla) açılmaz ve nedenini söyler. `COLLECTION`'a yeni bir
-ad verip belgeleri yeniden yükle ya da `docker compose down -v` ile sıfırdan başla; bu mem0 hafızasını da siler.
+**Önceki bir sürümden geçiyorsan:** parça koleksiyonunda artık adlandırılmış dense ve sparse vektörler var ve her
+parça, pasaj düzeyindeki atıfların kullandığı konumunu (`chunk`) saklıyor. API eski bir koleksiyonla (ya da
+`EMBED_DIM`'i farklı olanla) açılmaz ve nedenini söyler. `COLLECTION`'a yeni bir ad verip belgeleri yeniden yükle ya da
+`docker compose down -v` ile sıfırdan başla; bu mem0 hafızasını da siler. Kayıtlı sohbetler görüntülenmeye devam eder,
+atıfları belge düzeyinde kalır. Yeni isteğe bağlı ayarlar (`EMBED_BATCH`, `RERANK_MODEL`, `COLLECTION`)
+`.env.example`'da listeli.
 
 ## Uzun vadeli hafıza (mem0)
 
@@ -388,6 +396,7 @@ data/eval/        örnek el kitabı için altın set soruları
 litellm.yaml      takma adlar → sağlayıcılar
 docker-compose.yml Qdrant + LiteLLM (--profile app ile uygulama da)
 Dockerfile        uygulama imajı (uv, root olmayan kullanıcı)
+tests/            pytest testleri (dış servis gerekmez)
 ```
 
 ## Geliştirme
@@ -397,14 +406,22 @@ uv run pytest                      # LiteLLM/Ollama/Qdrant gerekmez
 uvx ruff check . && uvx ruff format --check .
 ```
 
+Testler Qdrant'ı süreç içinde (`:memory:`), hash'lenmiş kelime torbası embedding'leri ve sahte chat modelleriyle
+çalıştırır; parçalama, atıflar, hibrit arama, yükleme (PDF/DOCX dahil), kapının yönlendirmesi, streaming ve yeniden
+bağlanma ile silme uçlarını kapsar. GitHub Actions (`.github/workflows/ci.yml`) her push'ta ruff'ı, testleri ve Docker
+build'ini çalıştırır.
+
 ## Sınırlamalar
 
 - **Giriş, kimlik doğrulama değildir.** Kullanıcı adı yalnızca sohbet listesini ve hafızayı ayırır; adı bilen herkes o
-  kullanıcının sohbetlerini ve hafızasını okuyabilir ve silebilir. localhost dışına açmadan önce önüne gerçek bir kimlik doğrulama koy.
+  kullanıcının sohbetlerini ve hafızasını okuyabilir ve silebilir. localhost dışına açmadan önce önüne gerçek bir
+  kimlik doğrulama koy.
 - **Tek süreç.** Devam eden işlerin durumu (üretilen cevaplar ve akış olayları, arka plan görevleri) bellekte; tek
   uvicorn worker'ı çalıştır.
 - Kapanışta arka plandaki mem0 kayıtlarına bitmeleri için 10 saniye verilir; o zaman hâlâ sürenler bırakılır (ve
   loglanır), bir çökme de onları kaybettirir. Bir iş kuyruğu (arq, Celery) onları kalıcı yapar.
+- Atıf kontrolünde yalnızca çitli (` ``` `/`~~~`) ve satır içi kod atlanır; 4 boşlukla girintili kod metin gibi
+  kontrol edilir.
 - Regex cümle bölücü kısaltmalarda ("Dr. Smith") yanlış bölebilir; önemliyse pysbd/nltk kullan.
 - Sözcüksel eşleşmede kök bulma (stemming) yok: çekimli biçimler (Türkçe ekler, İngilizce çoğullar) yalnızca dense
   vektör üzerinden eşleşir.
