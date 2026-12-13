@@ -256,8 +256,7 @@ docker-compose.yml Qdrant + LiteLLM
 ## Geliştirme
 
 ```bash
-uv run python -m app.chunking      # kendi testleri
-uv run python -m app.citations
+uv run pytest                      # LiteLLM/Ollama/Qdrant gerekmez
 uvx ruff check . && uvx ruff format --check .
 ```
 

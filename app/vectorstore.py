@@ -38,6 +38,7 @@ async def add_document(text: str, source: str, metadata: dict[str, str]) -> int:
             payload={
                 "doc_id": doc_id,
                 "source": source,
+                "chunk": i,  # position in the document; chunk-level citations use "<source>#<chunk>"
                 "metadata": metadata,
                 "text": text[start:end],
                 "start": start,  # offsets in the full text → highlighted on the source page

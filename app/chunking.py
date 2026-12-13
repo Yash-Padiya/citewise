@@ -33,14 +33,3 @@ def chunk_spans(text: str, size: int = config.CHUNK_SIZE) -> list[tuple[int, int
         chunks.append((current[0][0], current[-1][1]))
     return chunks
 
-
-if __name__ == "__main__":
-    assert chunk_spans("") == []
-    assert chunk_spans("  One sentence.  ") == [(2, 15)]
-    text = "One two six. Four five 66! Seven eight 9?\n\nTen elevens"
-    assert [text[s:e] for s, e in chunk_spans(text, size=35)] == [
-        "One two six. Four five 66!",
-        "Four five 66! Seven eight 9?",
-        "Seven eight 9?\n\nTen elevens",
-    ], [text[s:e] for s, e in chunk_spans(text, size=35)]
-    print("ok")

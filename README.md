@@ -236,8 +236,8 @@ Chunk size, top-k and compaction thresholds are constants in `app/config.py`.
 app/
   main.py         FastAPI app, lifespan, endpoints, background compaction/pruning
   agent.py        LangGraph graph: gate → recall → agent ⇄ tools → remember; prompts; compaction
-  citations.py    citation matching and numbering (with a self-check)
-  chunking.py     sentence-based chunking with character offsets (with a self-check)
+  citations.py    citation matching and numbering
+  chunking.py     sentence-based chunking with character offsets
   vectorstore.py  Qdrant: chunk vectors + full documents
   memory.py       mem0 long-term memory on the same gateway and Qdrant
   llm.py          chat and embedding clients for the gateway
@@ -253,8 +253,7 @@ docker-compose.yml Qdrant + LiteLLM
 ## Development
 
 ```bash
-uv run python -m app.chunking      # self-checks
-uv run python -m app.citations
+uv run pytest                      # no LiteLLM/Ollama/Qdrant needed
 uvx ruff check . && uvx ruff format --check .
 ```
 

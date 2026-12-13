@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated
 
 import msgspec
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 
 NonEmpty = Annotated[str, msgspec.Meta(min_length=1)]
 UserId = Annotated[str, msgspec.Meta(min_length=1, max_length=64)]
+ThreadId = Annotated[str, msgspec.Meta(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 
 
 class IngestIn(msgspec.Struct):
@@ -31,7 +32,7 @@ class IngestIn(msgspec.Struct):
 class AskIn(msgspec.Struct):
     question: NonEmpty
     user_id: UserId = "default"  # login name: keys the conversation list and mem0 memory
-    thread_id: str | None = None  # short-term conversation (checkpointer) key
+    thread_id: ThreadId | None = None  # short-term conversation (checkpointer) key
 
 
 async def decode[T](request: Request, type_: type[T]) -> T:
@@ -79,6 +80,7 @@ async def tidy(thread_id: str) -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global graph, checkpointer
+    config.check()
     await vectorstore.setup()
     # Thread state lives in SQLite: conversations survive a server restart
     async with AsyncSqliteSaver.from_conn_string(config.DB_PATH) as checkpointer:
@@ -113,7 +115,7 @@ async def ingest(request: Request) -> Response:
 
 
 @app.get("/search")
-async def search(q: str, k: int = 4) -> Response:
+async def search(q: Annotated[str, Query(min_length=1)], k: Annotated[int, Query(ge=1, le=20)] = 4) -> Response:
     # Retrieval only, no LLM: for inspecting chunking and embedding quality
     return to_json(await vectorstore.search(q, k))
 

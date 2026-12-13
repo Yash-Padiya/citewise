@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS messages (
     conversation_id TEXT NOT NULL REFERENCES conversations (id),
     data TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, id);
 """)
 _lock = threading.Lock()  # one connection shared across threads
 

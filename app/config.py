@@ -25,3 +25,9 @@ TOP_K = 4
 
 COMPACT_MAX_TOKENS = 3000  # once a thread grows past this, older turns are summarised
 COMPACT_KEEP_TURNS = 2  # most recent user turns kept verbatim
+
+
+def check() -> None:
+    """Called at startup: fail with a clear message instead of an opaque error on the first request."""
+    if not LITELLM_KEY:
+        raise SystemExit("LITELLM_MASTER_KEY is not set: copy .env.example to .env and start with --env-file .env")
