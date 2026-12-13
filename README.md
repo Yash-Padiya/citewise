@@ -206,6 +206,52 @@ Which size: the gate is essentially an out-of-scope check, and in Cloudflare's o
 Clef scored 97.4 on CLINC150+OOS versus 66.8 for Clef-flash. Start with Clef if accuracy matters more than latency,
 and measure both on your own questions.
 
+## Evaluation
+
+`scripts/eval.py` scores the running app against a golden set of questions with known answers, so a change can be
+judged by numbers instead of a few hand-picked questions. `data/eval/sample.jsonl` covers the bundled handbook:
+28 on-topic questions over all seven documents (some need two documents, some avoid the documents' wording, five are
+in Turkish) and 6 off-topic ones.
+
+```bash
+uv run --env-file .env python -m scripts.eval data/eval/sample.jsonl                    # retrieval + answers
+uv run --env-file .env python -m scripts.eval data/eval/sample.jsonl --retrieval-only   # /search only, no LLM cost
+uv run --env-file .env python -m scripts.eval data/eval/sample.jsonl --k 8 --out results.json
+```
+
+It prints one row per question and a summary; `--out` writes every answer, citation and score as JSON. Each question
+runs in a new conversation as the user `eval` (`--user`), so the runs stay out of your own chat list and memory.
+
+| Metric | Via | Meaning |
+| --- | --- | --- |
+| hit@k | `/search` | Share of questions with at least one expected document in the top k results |
+| MRR | `/search` | Mean of 1/rank of the first expected document (1.0 = always first) |
+| recall@k | `/search` | Share of the expected documents found in the top k (matters for two-document questions) |
+| gate accuracy | `/ask` | Share of questions the gate judged correctly; off-topic precision and recall show whether it blocks real questions or lets small talk through |
+| fact recall | `/ask` | Share of the `answer_contains` facts found in the answer (case-insensitive; `a\|b` accepts either) |
+| citation precision / recall | `/ask` | Share of cited documents that were expected / of expected documents that were cited |
+| unverified | `/ask` | Share of answers with at least one citation that matched no retrieved passage |
+| latency p50 / p95 | `/ask` | End-to-end answer time |
+
+An on-topic question that the gate blocks counts as a miss for facts and citations. Low scores don't fail the run
+(exit code 1 means requests failed); for CI, `--min-hit-rate`, `--min-fact-recall` and `--min-gate-accuracy` make it
+exit with 3 below a threshold.
+
+The numbers depend on the chat and embedding models, so they are not a benchmark: use them to compare setups on the
+same golden set — chunk size and `TOP_K` (`app/config.py`; re-ingest after changing chunking), another embedding model
+or query prefix, a cheaper `GATE_MODEL` or a decision model in the gate, a reworded system prompt. Retrieval-only runs
+are fast and free, so tune retrieval with them first. Fact matching is a plain substring check and a correct answer
+phrased differently can count as a miss, so read the failing rows before trusting a drop.
+
+For your own documents, write a JSONL file with the same fields, one question per line (`notes` is optional):
+
+```json
+{"id": "leave-1", "question": "How many vacation days do new employees get?", "relevant": true, "sources": ["leave-policy.md"], "answer_contains": ["22"]}
+{"id": "off-1", "question": "Write a haiku about spring.", "relevant": false}
+```
+
+`sources` are the source names as ingested (relative paths).
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -251,7 +297,9 @@ app/
   config.py       settings from environment variables
   static/         chat page, source page, shared theme
 scripts/ingest.py index a folder through POST /ingest
+scripts/eval.py   score retrieval and answers against a golden set
 data/sample/      fictional employee handbook used by the demo
+data/eval/        golden questions for the sample handbook
 litellm.yaml      model aliases → providers
 docker-compose.yml Qdrant + LiteLLM
 ```

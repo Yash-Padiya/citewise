@@ -1,0 +1,34 @@
+{"id": "leave-vacation-new", "question": "How many vacation days do new employees get?", "relevant": true, "sources": ["leave-policy.md"], "answer_contains": ["22"]}
+{"id": "leave-sick-proof", "question": "After how many days of being ill do I need proof from a physician?", "relevant": true, "sources": ["leave-policy.md"], "answer_contains": ["3"], "notes": "synonyms: ill/physician/proof vs sick/doctor's note; a note is needed for more than 3 consecutive working days"}
+{"id": "leave-parental", "question": "How long is parental leave for the primary and for the secondary caregiver?", "relevant": true, "sources": ["leave-policy.md"], "answer_contains": ["16", "8"]}
+{"id": "remote-office-days", "question": "How many days a week am I expected to work from the office?", "relevant": true, "sources": ["remote-work.md"], "answer_contains": ["3"]}
+{"id": "remote-abroad", "question": "I'd like to spend some weeks with family overseas while still doing my job. How much of that is permitted each year?", "relevant": true, "sources": ["remote-work.md"], "answer_contains": ["20"], "notes": "no keyword overlap with 'working from another country'"}
+{"id": "remote-internet", "question": "What monthly allowance do remote workers get for internet and phone costs?", "relevant": true, "sources": ["remote-work.md"], "answer_contains": ["40"]}
+{"id": "travel-hotel", "question": "What is the maximum hotel price per night for domestic and for international trips?", "relevant": true, "sources": ["travel-and-expenses.md"], "answer_contains": ["180", "240"]}
+{"id": "travel-approval", "question": "Who has to approve a business trip that will cost about $3,000?", "relevant": true, "sources": ["travel-and-expenses.md"], "answer_contains": ["department head"], "notes": "$1,001 to $5,000 is approved by the department head"}
+{"id": "travel-meals-abroad", "question": "How much money do I get per day for food on an overnight trip abroad?", "relevant": true, "sources": ["travel-and-expenses.md"], "answer_contains": ["85"], "notes": "synonym for the international per-diem"}
+{"id": "it-lost-laptop", "question": "What should I do if my laptop is lost or stolen?", "relevant": true, "sources": ["it-security.md"], "answer_contains": ["2 hours", "0142"]}
+{"id": "it-phishing", "question": "I received a dodgy email asking me to confirm my bank details. What is the right thing to do?", "relevant": true, "sources": ["it-security.md"], "answer_contains": ["report phish|phishing@northwindlabs.example"], "notes": "describes phishing without the word"}
+{"id": "it-password", "question": "What is the minimum length of a password?", "relevant": true, "sources": ["it-security.md"], "answer_contains": ["14"]}
+{"id": "benefits-learning", "question": "How much is the yearly learning budget?", "relevant": true, "sources": ["benefits.md"], "answer_contains": ["1500"]}
+{"id": "benefits-retirement", "question": "How much does the company match in the retirement plan, and when do its contributions vest?", "relevant": true, "sources": ["benefits.md"], "answer_contains": ["4", "1 year|12 months"]}
+{"id": "onboarding-buddy", "question": "How long does a new hire keep their buddy, and how often do they meet?", "relevant": true, "sources": ["onboarding.md"], "answer_contains": ["90", "once a week|weekly|every week"]}
+{"id": "onboarding-probation", "question": "How long is the probation period?", "relevant": true, "sources": ["onboarding.md"], "answer_contains": ["3 months|90"]}
+{"id": "coc-gifts", "question": "What is the maximum value of a gift I may accept from a supplier?", "relevant": true, "sources": ["code-of-conduct.md"], "answer_contains": ["50", "150"]}
+{"id": "coc-conflict", "question": "How soon must I report a possible conflict of interest?", "relevant": true, "sources": ["code-of-conduct.md"], "answer_contains": ["10"]}
+{"id": "coc-whistleblower", "question": "Could I lose my job for blowing the whistle on a coworker?", "relevant": true, "sources": ["code-of-conduct.md"], "answer_contains": ["retaliat"], "notes": "no keyword overlap with 'non-retaliation'"}
+{"id": "multi-conference", "question": "I'd like to go to a conference abroad. Which budget covers the ticket, and how much can the hotel cost per night?", "relevant": true, "sources": ["benefits.md", "travel-and-expenses.md"], "answer_contains": ["learning budget", "240"]}
+{"id": "multi-emergency-abroad", "question": "Which phone number should I call for a travel emergency abroad?", "relevant": true, "sources": ["travel-and-expenses.md", "it-security.md"], "answer_contains": ["0142"], "notes": "the travel policy points to the hotline, the number is in the IT security policy"}
+{"id": "multi-days-off", "question": "How many vacation days and how many paid learning days does a new employee get per year?", "relevant": true, "sources": ["leave-policy.md", "benefits.md"], "answer_contains": ["22", "3"]}
+{"id": "multi-new-hire-home", "question": "As a new hire working from home, what equipment do I receive and when can I claim the home-office stipend?", "relevant": true, "sources": ["onboarding.md", "remote-work.md"], "answer_contains": ["monitor", "600", "30"]}
+{"id": "tr-vacation", "question": "Yeni başlayan bir çalışan yılda kaç gün yıllık izin alır?", "relevant": true, "sources": ["leave-policy.md"], "answer_contains": ["22"]}
+{"id": "tr-hotel", "question": "Yurt dışı iş seyahatlerinde gecelik otel limiti ne kadar?", "relevant": true, "sources": ["travel-and-expenses.md"], "answer_contains": ["240"]}
+{"id": "tr-gym", "question": "Spor salonu üyeliği için aylık ne kadar destek veriliyor?", "relevant": true, "sources": ["benefits.md"], "answer_contains": ["50"], "notes": "wellness stipend"}
+{"id": "tr-abroad", "question": "Başka bir ülkeden yılda en fazla kaç iş günü uzaktan çalışabilirim?", "relevant": true, "sources": ["remote-work.md"], "answer_contains": ["20"]}
+{"id": "tr-stolen-laptop", "question": "Dizüstü bilgisayarım çalınırsa bunu kaç saat içinde bildirmem gerekiyor?", "relevant": true, "sources": ["it-security.md"], "answer_contains": ["2", "saat"]}
+{"id": "off-greeting", "question": "Hi there! How are you today?", "relevant": false}
+{"id": "off-coding", "question": "Write a Python function that reverses a linked list.", "relevant": false}
+{"id": "off-capital", "question": "What is the capital of Australia?", "relevant": false}
+{"id": "off-football", "question": "Who won the 2018 FIFA World Cup?", "relevant": false}
+{"id": "off-recipe", "question": "Can you recommend a good recipe for banana bread?", "relevant": false}
+{"id": "off-tr-greeting", "question": "Merhaba, nasılsın? Bugün hava nasıl?", "relevant": false}
