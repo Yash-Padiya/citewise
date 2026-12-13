@@ -13,6 +13,9 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 - **Agentic retrieval** — a LangGraph agent decides whether to search, with which query, and how many times.
 - **Verified citations** — every `[source]` in an answer is matched against the passages the tool actually returned
   in that conversation; matches become numbered links, anything else is marked `[?]` with a warning.
+- **Streaming answers** — the answer appears as the agent writes it, with the current search query shown before
+  that; when it is done, the verified version with numbered citations replaces it. Generation runs on the server,
+  not in the request: leave for a source page and it keeps going, come back and the page re-attaches to it.
 - **Source viewer** — each citation opens the full document with the quoted passage highlighted (chunks are exact
   character slices of the original, so highlighting is precise).
 - **Relevance gate** — a cheap yes/no model call stops off-topic questions before search, the agent and memory run;
@@ -45,7 +48,7 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 
 ```mermaid
 flowchart LR
-    UI[Browser UI] -->|POST /ask| API[FastAPI]
+    UI[Browser UI] -->|POST /ask/stream| API[FastAPI]
     API --> G{gate<br/>on topic?}
     G -->|no| R[canned reply]
     G -->|yes| M[recall<br/>mem0 facts]
@@ -70,6 +73,12 @@ flowchart LR
    numbers the matches, and lists the rest as unverified.
 6. **Tidy** — after the response, a background task compacts long histories (keeps the last 2 turns verbatim,
    summarises the rest) and prunes old checkpoints. A new question on the same chat waits for it.
+
+**Streaming.** `POST /ask/stream` starts the turn as a server-side task and returns server-sent events: the search
+queries, the agent's answer token by token, and finally the same JSON `POST /ask` returns. The task is not tied to the
+HTTP connection: if the browser goes away (a source page, a reload) the answer is still finished, saved and tidied, and
+`GET /users/{user}/conversations/{id}/stream` re-attaches to it, replaying the events so far and then following live.
+`POST /ask` runs the same task and only waits for the result.
 
 This verifies *that a cited document was really retrieved*, not that each sentence is entailed by it; claim-level
 checking (an NLI or LLM-judge pass) is a natural next step.
@@ -222,13 +231,25 @@ Chunk size, top-k and compaction thresholds are constants in `app/config.py`.
 | Method | Path | Description |
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; `409` if that chat is already answering |
+| `POST` | `/ask/stream` | Same body; `text/event-stream` of the events below, ending with `done` or `error`; same `404`/`409` |
 | `POST` | `/ingest` | `{text, source, metadata?}` with `Authorization: Bearer $INGEST_KEY` → `{chunks}` |
 | `GET` | `/search?q=&k=` | Retrieval only, no LLM — useful for tuning chunking |
 | `GET` | `/documents/{doc_id}` | Full text and metadata of a source |
 | `GET` | `/users/{user}/conversations` | Conversation list (`pending` while answering) |
 | `GET` | `/users/{user}/conversations/{id}` | Messages with their sources |
+| `GET` | `/users/{user}/conversations/{id}/stream` | Re-attach: replays the answer in progress, then follows it; if none is running, sends the stored reply as `done` |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent-side state: compaction summary and kept messages |
 | `GET` | `/memories/{user}` | What mem0 remembers about a user |
+
+Stream events (`event: <name>` and a JSON `data:` line):
+
+| Event | Data | Meaning |
+| --- | --- | --- |
+| `status` | `{stage: "start", thread_id}` or `{stage: "search", query}` | Turn started; the agent is searching |
+| `token` | `{text}` | Next piece of the agent's answer (the gate and compaction are not streamed) |
+| `reset` | `{}` | The agent called a tool: drop the text streamed so far, it was not the answer |
+| `done` | as `POST /ask` | Final answer; replaces the streamed text, whose `[source]` brackets are not yet checked |
+| `error` | `{detail}` | The answer could not be generated |
 
 ## Project structure
 
@@ -261,7 +282,8 @@ uvx ruff check . && uvx ruff format --check .
 
 - **Login is not authentication.** The username only separates chat lists and memory; anyone who knows a name can
   read that user's chats and memories. Put real auth in front before exposing it beyond localhost.
-- **Single process.** In-flight state (`active`, background tasks) lives in memory; run one uvicorn worker.
+- **Single process.** In-flight state (answers being generated with their stream events, background tasks) lives in
+  memory; run one uvicorn worker.
 - A background mem0 write still running at shutdown is lost.
 - The regex sentence splitter can break on abbreviations ("Dr. Smith"); swap in pysbd/nltk if that matters.
 - Reasoning models may reject a forced `tool_choice`, so the gate uses JSON mode.

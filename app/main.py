@@ -2,14 +2,16 @@ import asyncio
 import logging
 import secrets
 import uuid
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
 import msgspec
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app import config, history, memory, vectorstore
@@ -46,10 +48,50 @@ def to_json(data) -> Response:
     return Response(msgspec.json.encode(data), media_type="application/json")
 
 
+def sse(event: str, data: dict) -> bytes:
+    return b"event: " + event.encode() + b"\ndata: " + msgspec.json.encode(data) + b"\n\n"
+
+
+class Run:
+    """One answer being generated, in its own task: a client that disconnects (e.g. opens a source page) doesn't
+    cancel it. Every event is kept while the answer runs, so a client can (re)attach at any time and replay it."""
+
+    def __init__(self) -> None:
+        self.events: list[bytes] = []
+        self.finished = False
+        self.task: asyncio.Task[dict | None]
+        self._wake = asyncio.Event()
+
+    def publish(self, event: str, data: dict) -> None:
+        self.events.append(sse(event, data))
+        self.finished = event in ("done", "error")
+        self._wake.set()  # wakes current followers; later ones wait on a fresh Event
+        self._wake = asyncio.Event()
+
+    async def follow(self) -> AsyncIterator[bytes]:
+        sent = 0
+        while True:
+            wake = self._wake  # taken before draining: an event published while we yield sets this one
+            while sent < len(self.events):
+                yield self.events[sent]
+                sent += 1
+            if self.finished:
+                return
+            await wake.wait()
+
+
+def event_stream(events: AsyncIterator[bytes] | Iterable[bytes]) -> StreamingResponse:
+    # X-Accel-Buffering: a reverse proxy (nginx) would otherwise buffer the whole answer
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    return StreamingResponse(events, media_type="text/event-stream", headers=headers)
+
+
 STATIC = Path(__file__).with_name("static")
 graph = None  # compiled in lifespan with the async checkpointer
 checkpointer: AsyncSqliteSaver | None = None
-active: set[str] = set()  # conversations whose answer is being generated (single process, single event loop)
+# ponytail: in-flight state lives in this process's memory (single uvicorn worker, single event loop); several
+# workers would need a shared store and pub/sub (e.g. Redis) for runs and their events
+active: dict[str, Run] = {}  # conversations whose answer is being generated
 tidying: dict[str, asyncio.Task] = {}  # conversations being compacted/pruned in the background after an answer
 
 
@@ -86,7 +128,9 @@ async def lifespan(_: FastAPI):
     async with AsyncSqliteSaver.from_conn_string(config.DB_PATH) as checkpointer:
         graph = builder.compile(checkpointer=checkpointer)
         yield
-        await asyncio.gather(*tidying.values())  # finish before the connection closes
+        # finish before the connection closes; answers first, they schedule a tidy when done
+        await asyncio.gather(*(run.task for run in active.values()), return_exceptions=True)
+        await asyncio.gather(*tidying.values())
 
 
 app = FastAPI(title="citewise", lifespan=lifespan)
@@ -120,9 +164,11 @@ async def search(q: Annotated[str, Query(min_length=1)], k: Annotated[int, Query
     return to_json(await vectorstore.search(q, k))
 
 
-@app.post("/ask")
-async def ask(request: Request) -> Response:
-    body = await decode(request, AskIn)
+FAILED = {"answer": "⚠ Could not generate an answer, please try again.", "sources": [], "unverified": []}
+
+
+async def start(body: AskIn) -> Run:
+    """Validates the question and starts answering it in the background; POST /ask and /ask/stream share this."""
     thread_id = body.thread_id or str(uuid.uuid4())
     # ponytail: password-less login; this only stops writing into someone else's chat by accident, it is not auth
     if await asyncio.to_thread(history.owner, thread_id) not in (None, body.user_id):
@@ -130,28 +176,68 @@ async def ask(request: Request) -> Response:
     # Different conversations run concurrently; one conversation never generates two answers at once
     if thread_id in active:
         raise HTTPException(409, "The previous question in this conversation is still being answered")
-    active.add(thread_id)
+    run = active[thread_id] = Run()
+    run.task = asyncio.create_task(answer(run, thread_id, body.question, body.user_id))
+    return run
+
+
+async def answer(run: Run, thread_id: str, question: str, user_id: str) -> dict | None:
+    """Runs one turn and saves it to the history; publishes the outcome and returns it (None on failure)."""
+    result = None
+    run.publish("status", {"stage": "start", "thread_id": thread_id})
     try:
         if pending := tidying.get(thread_id):
             await pending  # don't read state before the previous turn's compaction finishes
-        await asyncio.to_thread(history.start, thread_id, body.user_id, body.question)
+        await asyncio.to_thread(history.start, thread_id, user_id, question)
         try:
-            result = await graph.ainvoke(
-                {"messages": [("user", body.question)], "user_id": body.user_id},
-                {"configurable": {"thread_id": thread_id}},
-            )
+            state = await generate(run, thread_id, {"messages": [("user", question)], "user_id": user_id})
         except Exception:
             log.exception("answer failed: %s", thread_id)
-            failed = {"answer": "⚠ Could not generate an answer, please try again.", "sources": [], "unverified": []}
-            await asyncio.to_thread(history.finish, thread_id, failed)
-            raise HTTPException(502, "Could not generate an answer") from None
-        answer, sources, unverified = cite(result["messages"])
-        reply = {"answer": answer, "sources": sources, "unverified": unverified}
+            await asyncio.to_thread(history.finish, thread_id, FAILED)
+            return None
+        text, sources, unverified = cite(state["messages"])
+        reply = {"answer": text, "sources": sources, "unverified": unverified}
         await asyncio.to_thread(history.finish, thread_id, reply)
+        result = {**reply, "thread_id": thread_id, "relevant": state["relevant"]}
+        return result
     finally:
-        active.discard(thread_id)
-    tidying[thread_id] = asyncio.create_task(tidy(thread_id))
-    return to_json({**reply, "thread_id": thread_id, "relevant": result["relevant"]})
+        del active[thread_id]  # before publishing: a client that reloads the list on `done` sees it finished
+        if result:
+            tidying[thread_id] = asyncio.create_task(tidy(thread_id))
+            run.publish("done", result)
+        else:  # also on cancellation or a history error: followers must never wait forever
+            run.publish("error", {"detail": "Could not generate an answer"})
+
+
+async def generate(run: Run, thread_id: str, inputs: dict) -> dict:
+    """Runs the graph, publishing the search queries and the agent's answer as it is written; returns the state."""
+    cfg = {"configurable": {"thread_id": thread_id}}
+    async for mode, chunk in graph.astream(inputs, cfg, stream_mode=["messages", "updates"]):
+        if mode == "messages":
+            message, meta = chunk
+            # Only the agent node's LLM: the gate's JSON and tool results are not part of the answer
+            if meta.get("langgraph_node") == "agent" and isinstance(message, AIMessage) and message.text:
+                run.publish("token", {"text": str(message.text)})
+        elif (update := chunk.get("agent")) and (calls := update["messages"][-1].tool_calls):
+            run.publish("reset", {})  # text written before a tool call is not the answer
+            for call in calls:
+                run.publish("status", {"stage": "search", "query": str(call["args"].get("query", ""))})
+    return (await graph.aget_state(cfg)).values
+
+
+@app.post("/ask")
+async def ask(request: Request) -> Response:
+    run = await start(await decode(request, AskIn))
+    # shield: as with the stream, a client that goes away doesn't cancel the answer
+    if (result := await asyncio.shield(run.task)) is None:
+        raise HTTPException(502, "Could not generate an answer")
+    return to_json(result)
+
+
+@app.post("/ask/stream")
+async def ask_stream(request: Request) -> StreamingResponse:
+    run = await start(await decode(request, AskIn))
+    return event_stream(run.follow())
 
 
 @app.get("/users/{user_id}/conversations")
@@ -165,6 +251,22 @@ async def conversation(user_id: str, conversation_id: str) -> Response:
     if await asyncio.to_thread(history.owner, conversation_id) != user_id:
         raise HTTPException(404, "Conversation not found")
     return to_json(await asyncio.to_thread(history.messages, conversation_id))
+
+
+@app.get("/users/{user_id}/conversations/{conversation_id}/stream")
+async def reattach(user_id: str, conversation_id: str) -> StreamingResponse:
+    """Re-attaches to an answer in progress: replays its events so far, then follows it live."""
+    if await asyncio.to_thread(history.owner, conversation_id) != user_id:
+        raise HTTPException(404, "Conversation not found")
+    if run := active.get(conversation_id):
+        return event_stream(run.follow())
+    # Nothing running (already finished, or the server restarted mid-answer): the stored reply is the outcome
+    last = (await asyncio.to_thread(history.messages, conversation_id))[-1]
+    if last.pop("role") == "assistant":
+        event = sse("done", {**last, "thread_id": conversation_id})
+    else:
+        event = sse("error", {"detail": "The answer was interrupted, please ask again"})
+    return event_stream([event])
 
 
 @app.get("/users/{user_id}/conversations/{conversation_id}/state")

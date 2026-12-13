@@ -55,6 +55,10 @@
   .assistant blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
   .assistant hr { border: none; border-top: 1px solid var(--border); }
   .thinking { color: var(--muted); }
+  /* Answer being written: a caret after the last block */
+  .streaming > :last-child::after { content: "▍"; margin-left: 2px; color: var(--muted); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .streaming > :last-child::after { animation: none; } }
   .error { color: var(--error); }
 
   /* Citation markers: [1] becomes a superscript link */
@@ -178,11 +182,13 @@
   let threadId = null;
   let convs = null; // null = failed to load, [] = empty
   // Per-conversation state: nothing blocks, other conversations stay usable while one waits
-  const pending = new Map(); // threadId -> request start (ms); only requests sent from this tab
+  // threadId -> { started, status, text } for every answer stream this tab follows (asked here or re-attached)
+  const pending = new Map();
   const unread = new Set(); // conversations answered in the background and not opened yet
-  let placeholder = null; // the "searching" bubble in the open conversation
-  let tickTimer = null; // the placeholder's single timer
-  const isPending = (id) => pending.has(id) || (id === threadId && !!placeholder);
+  let placeholder = null; // the bubble of the answer being written in the open conversation
+  let tickTimer = null; // the placeholder's single timer (elapsed seconds while there is no text yet)
+  let drawTimer = null; // throttles re-rendering the markdown while tokens arrive
+  const isPending = (id) => pending.has(id);
 
   const userUrl = () => `/users/${encodeURIComponent(user)}/conversations`;
 
@@ -296,7 +302,10 @@
         if (m.role === "user") addMessage("user").textContent = m.content;
         else renderAnswer(addMessage("assistant"), m);
       }
-      if (pending.has(id) || convs?.find((c) => c.id === id)?.pending) showThinking(id);
+      // The question is stored as soon as it arrives: if it is the last message, the answer is still being
+      // generated (asked in another tab, or before a reload / a visit to a source page) and showThinking
+      // re-attaches to it; if the server isn't generating it any more, the stream ends right away
+      if (pending.has(id) || msgs.at(-1)?.role === "user") showThinking(id);
       $("scroll").scrollTop = (restoreScroll ? savedScroll(id) : null) ?? $("scroll").scrollHeight;
     } catch {
       if (threadId !== id) return;
@@ -366,33 +375,114 @@
 
   function clearThinking() {
     clearInterval(tickTimer);
-    tickTimer = placeholder = null;
+    clearTimeout(drawTimer);
+    tickTimer = drawTimer = placeholder = null;
   }
-  // "Searching" bubble in the open conversation; the timer continues from the recorded start
+  // Bubble for the answer being written in the open conversation; follows the server if this tab isn't already
   function showThinking(id) {
     clearThinking();
-    const bubble = addMessage("assistant");
-    bubble.classList.add("thinking");
-    placeholder = bubble;
-    const started = pending.get(id) ?? Date.now();
-    let ticks = 0;
-    const tick = () => (bubble.textContent = `Searching documents… ${Math.round((Date.now() - started) / 1000)} s`);
-    tick();
-    tickTimer = setInterval(() => {
-      tick();
-      // request started in another tab or before a reload: poll the server for the answer
-      if (!pending.has(id) && ++ticks % 3 === 0) checkRemote(id, bubble);
-    }, 1000);
+    if (!pending.has(id)) attach(id);
+    placeholder = addMessage("assistant");
+    drawThinking();
+    tickTimer = setInterval(() => { if (!pending.get(threadId)?.text) drawThinking(); }, 1000);
   }
-  async function checkRemote(id, bubble) {
-    await loadList();
-    if (placeholder !== bubble || threadId !== id || pending.has(id)) return;
-    if (convs && !convs.find((c) => c.id === id)?.pending) openConversation(id);
+  // Status line until the first token, then the text so far as sanitised markdown (raw [source] brackets shown
+  // as plain markers: they are numbered and checked only in the final answer)
+  function drawThinking() {
+    const state = pending.get(threadId);
+    if (!placeholder || !state) return;
+    const scroll = $("scroll");
+    const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 40;
+    if (state.text) {
+      placeholder.className = "bubble streaming";
+      const text = state.text.replace(/\[([^\[\]]+)\](?!\()/g,
+        (m, name) => `<sup class="cite"><span title="${escapeAttr(name)}">…</span></sup>`);
+      placeholder.innerHTML = DOMPurify.sanitize(marked.parse(text));
+    } else {
+      placeholder.className = "bubble thinking";
+      const what = state.status?.stage === "search" ? `Searching: ${state.status.query}…` : "Thinking…";
+      placeholder.textContent = `${what} ${Math.round((Date.now() - state.started) / 1000)} s`;
+    }
+    if (atBottom) scroll.scrollTop = scroll.scrollHeight;
+  }
+  function scheduleDraw() {
+    drawTimer ??= setTimeout(() => { drawTimer = null; drawThinking(); }, 80);
   }
 
-  async function ask(id, question) {
+  // Server-sent events from a fetch response (EventSource can't POST): calls onEvent(name, data) per event
+  async function readEvents(res, onEvent) {
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += value;
+      let end;
+      while ((end = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const field = (name) => block.split("\n").find((l) => l.startsWith(`${name}: `))?.slice(name.length + 2);
+        if (onEvent(field("event"), JSON.parse(field("data"))) === false) return reader.cancel();
+      }
+    }
+  }
+  async function errorMessage(res) {
+    const text = await res.text();
+    let detail = text;
+    try { detail = JSON.parse(text).detail ?? text; } catch {}
+    return `${res.status} ${typeof detail === "string" ? detail : JSON.stringify(detail)}`;
+  }
+
+  // Reads an answer stream for conversation id into its pending state until done or error.
+  // The server keeps generating if this connection drops (e.g. a source page is opened).
+  async function follow(id, state, request) {
     const asker = user;
-    pending.set(id, Date.now());
+    let data, error;
+    try {
+      const res = await request;
+      if (!res.ok) throw new Error(await errorMessage(res));
+      await readEvents(res, (event, payload) => {
+        if (pending.get(id) !== state) return false; // signed out meanwhile
+        if (event === "token") state.text += payload.text;
+        else if (event === "reset") state.text = ""; // the agent searched: text before the tool call is dropped
+        else if (event === "status") state.status = payload;
+        else if (event === "done") data = payload;
+        else if (event === "error") error = new Error(payload.detail);
+        if (data || error) return false;
+        if (id === threadId) event === "token" ? scheduleDraw() : drawThinking();
+      });
+      if (!data && !error) throw new Error("Connection lost");
+    } catch (err) {
+      error ??= err;
+    }
+
+    if (pending.get(id) !== state) return;
+    pending.delete(id);
+    if (user !== asker) return; // signed out while waiting
+    if (id === threadId && placeholder) {
+      const bubble = placeholder;
+      clearThinking();
+      bubble.className = error ? "bubble error" : "bubble";
+      if (error) bubble.textContent = `Error: ${error.message}`;
+      else renderAnswer(bubble, data); // final version: numbered, verified citations and source cards
+    } else if (id === threadId) {
+      openConversation(id); // arrived while the conversation was loading: show the server copy
+    } else {
+      unread.add(id);
+    }
+    updateSend();
+    await loadList();
+  }
+  // Re-attach to an answer the server is already generating: it replays the events so far, then follows live
+  function attach(id) {
+    const state = { started: Date.now(), status: null, text: "" };
+    pending.set(id, state);
+    follow(id, state, fetch(`${userUrl()}/${encodeURIComponent(id)}/stream`));
+  }
+
+  function ask(id, question) {
+    const state = { started: Date.now(), status: null, text: "" };
+    pending.set(id, state);
     addMessage("user").textContent = question;
     showThinking(id);
     // add to the sidebar right away / move to the top
@@ -401,41 +491,11 @@
     convs = [{ ...prev, id, title: prev?.title || question.slice(0, 60), pending: true }, ...convs.filter((c) => c.id !== id)];
     renderList();
     updateSend();
-
-    let data, error;
-    try {
-      const res = await fetch("/ask", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, user_id: asker, thread_id: id }),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        let detail = text;
-        try { detail = JSON.parse(text).detail ?? text; } catch {}
-        throw new Error(`${res.status} ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
-      }
-      data = await res.json();
-    } catch (err) {
-      error = err;
-    }
-
-    pending.delete(id);
-    if (user !== asker) return; // signed out while waiting
-    if (id === threadId && placeholder) {
-      const bubble = placeholder;
-      clearThinking();
-      bubble.className = error ? "bubble error" : "bubble";
-      if (error) bubble.textContent = `Error: ${error.message}`;
-      else renderAnswer(bubble, data);
-      bubble.parentElement.previousElementSibling?.scrollIntoView({ block: "start", behavior: "smooth" });
-    } else if (id === threadId) {
-      openConversation(id); // arrived while the conversation was loading: show the server copy
-    } else {
-      unread.add(id);
-    }
-    updateSend();
-    await loadList();
+    follow(id, state, fetch("/ask/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, user_id: user, thread_id: id }),
+    }));
   }
 
   const input = $("input");

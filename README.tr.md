@@ -14,6 +14,9 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
   karar verir.
 - **Doğrulanan atıflar** — cevaptaki her `[kaynak]`, o sohbette aracın gerçekten getirdiği pasajlarla karşılaştırılır;
   eşleşenler numaralı linke dönüşür, eşleşmeyenler `[?]` ve uyarıyla gösterilir.
+- **Akan cevaplar** — cevap, agent yazdıkça ekrana gelir; öncesinde o an aranan sorgu görünür. Cevap bitince yerini
+  numaralı ve doğrulanmış atıflı hali alır. Üretim istekte değil sunucuda çalışır: kaynak sayfasına gitsen de devam
+  eder, geri dönünce sayfa kaldığı yerden yeniden bağlanır.
 - **Kaynak görüntüleyici** — her atıf belgenin tamamını açar ve alıntılanan pasajı vurgular (parçalar orijinal metnin
   birebir karakter dilimleri olduğu için vurgu tam yerine oturur).
 - **İlgi kapısı (gate)** — ucuz bir evet/hayır model çağrısı, konu dışı soruları arama, agent ve hafıza çalışmadan
@@ -46,7 +49,7 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
 
 ```mermaid
 flowchart LR
-    UI[Tarayıcı arayüzü] -->|POST /ask| API[FastAPI]
+    UI[Tarayıcı arayüzü] -->|POST /ask/stream| API[FastAPI]
     API --> G{gate<br/>konuyla ilgili mi?}
     G -->|hayır| R[sabit cevap]
     G -->|evet| M[recall<br/>mem0 bilgileri]
@@ -71,6 +74,12 @@ flowchart LR
    numaralandırır, kalanları doğrulanamayan olarak listeler.
 6. **Toparlama** — cevaptan sonra arka plandaki bir görev uzun geçmişi sıkıştırır (son 2 tur aynen kalır, gerisi
    özetlenir) ve eski checkpoint'leri siler. Aynı sohbete gelen yeni soru bunun bitmesini bekler.
+
+**Akış (streaming).** `POST /ask/stream` turu sunucu tarafında bir görev olarak başlatır ve server-sent events döner:
+arama sorguları, agent'ın cevabı token token ve en sonda `POST /ask`'in döndüğü JSON'un aynısı. Görev HTTP bağlantısına
+bağlı değildir: tarayıcı ayrılsa da (kaynak sayfası, sayfa yenileme) cevap yine tamamlanır, kaydedilir ve toparlanır;
+`GET /users/{user}/conversations/{id}/stream` ona yeniden bağlanır, o ana kadarki olayları tekrar oynatır ve canlı
+izlemeye devam eder. `POST /ask` aynı görevi çalıştırır, yalnızca sonucu bekler.
 
 Bu, *atıf yapılan belgenin gerçekten getirildiğini* doğrular; her cümlenin o belgede geçtiğini değil. Cümle
 düzeyinde kontrol (NLI ya da LLM-hakem) doğal bir sonraki adım.
@@ -225,13 +234,25 @@ Parça boyutu, top-k ve sıkıştırma eşikleri `app/config.py` içinde sabitti
 | Metot | Yol | Açıklama |
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; o sohbet zaten cevaplanıyorsa `409` |
+| `POST` | `/ask/stream` | Aynı gövde; aşağıdaki olaylardan oluşan, `done` ya da `error` ile biten `text/event-stream`; `404`/`409` aynı |
 | `POST` | `/ingest` | `Authorization: Bearer $INGEST_KEY` ile `{text, source, metadata?}` → `{chunks}` |
 | `GET` | `/search?q=&k=` | Yalnızca arama, LLM yok — parçalamayı ayarlamak için |
 | `GET` | `/documents/{doc_id}` | Bir kaynağın tam metni ve metadata'sı |
 | `GET` | `/users/{user}/conversations` | Sohbet listesi (cevaplanırken `pending`) |
 | `GET` | `/users/{user}/conversations/{id}` | Kaynaklarıyla birlikte mesajlar |
+| `GET` | `/users/{user}/conversations/{id}/stream` | Yeniden bağlanma: süren cevabı baştan oynatır, sonra izler; süren yoksa kayıtlı cevabı `done` olarak gönderir |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent tarafındaki state: sıkıştırma özeti ve tutulan mesajlar |
 | `GET` | `/memories/{user}` | mem0'ın kullanıcı hakkında hatırladıkları |
+
+Akış olayları (`event: <ad>` ve JSON bir `data:` satırı):
+
+| Olay | Veri | Anlamı |
+| --- | --- | --- |
+| `status` | `{stage: "start", thread_id}` ya da `{stage: "search", query}` | Tur başladı; agent arama yapıyor |
+| `token` | `{text}` | Agent'ın cevabının sıradaki parçası (kapı ve sıkıştırma akmaz) |
+| `reset` | `{}` | Agent bir araç çağırdı: o ana kadar akan metni at, cevap o değildi |
+| `done` | `POST /ask` ile aynı | Son cevap; akan metnin yerini alır (onun `[kaynak]` köşeli parantezleri henüz doğrulanmamıştır) |
+| `error` | `{detail}` | Cevap üretilemedi |
 
 ## Proje yapısı
 
@@ -264,7 +285,8 @@ uvx ruff check . && uvx ruff format --check .
 
 - **Giriş, kimlik doğrulama değildir.** Kullanıcı adı yalnızca sohbet listesini ve hafızayı ayırır; adı bilen herkes o
   kullanıcının sohbetlerini ve hafızasını okuyabilir. localhost dışına açmadan önce önüne gerçek bir kimlik doğrulama koy.
-- **Tek süreç.** Devam eden işlerin durumu (`active`, arka plan görevleri) bellekte; tek uvicorn worker'ı çalıştır.
+- **Tek süreç.** Devam eden işlerin durumu (üretilen cevaplar ve akış olayları, arka plan görevleri) bellekte; tek
+  uvicorn worker'ı çalıştır.
 - Kapanış anında hâlâ süren bir mem0 yazımı kaybolur.
 - Regex cümle bölücü kısaltmalarda ("Dr. Smith") yanlış bölebilir; önemliyse pysbd/nltk kullan.
 - Akıl yürüten (reasoning) modeller zorunlu `tool_choice`'u reddedebildiği için kapı JSON modu kullanır.
