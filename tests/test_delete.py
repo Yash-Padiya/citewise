@@ -38,11 +38,11 @@ async def test_delete_conversation(client):
 
     assert (await client.delete(f"/users/bob/conversations/{cid}")).status_code == 404  # not the owner
 
-    main.active.add(cid)
+    main.active[cid] = None  # only membership matters to the endpoint
     try:
         assert (await client.delete(f"/users/alice/conversations/{cid}")).status_code == 409  # answering
     finally:
-        main.active.discard(cid)
+        main.active.pop(cid)
 
     assert (await client.delete(f"/users/alice/conversations/{cid}")).status_code == 204
     assert history.owner(cid) is None

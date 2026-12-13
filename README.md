@@ -16,6 +16,9 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 - **Verified, passage-level citations** — the agent cites the exact passage it used (`[leave-policy.md#3]`), and every
   citation is matched against the passages the tool actually returned in that conversation; matches become numbered
   links, citations of anything that wasn't retrieved are marked `[?]` with a warning.
+- **Streaming answers** — the answer appears as the agent writes it, with the current search query shown before
+  that; when it is done, the verified version with numbered citations replaces it. Generation runs on the server,
+  not in the request: leave for a source page and it keeps going, come back and the page re-attaches to it.
 - **Source viewer** — each citation opens the full document with the cited passage highlighted (chunks are exact
   character slices of the original, so highlighting is precise).
 - **Relevance gate** — one cheap model call stops off-topic questions before search and the agent run, and decides
@@ -49,7 +52,7 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 
 ```mermaid
 flowchart LR
-    UI[Browser UI] -->|POST /ask| API[FastAPI]
+    UI[Browser UI] -->|POST /ask/stream| API[FastAPI]
     API --> G{gate<br/>on topic?}
     G -->|no| R[canned reply]
     G -->|yes| M[recall<br/>mem0 facts]
@@ -90,6 +93,12 @@ The sparse side needs no model: words are case- and accent-folded (`İzin`, `izi
 and fuses the two rankings with Reciprocal Rank Fusion, so `score` in the results is a rank-based fusion score (or the
 reranker's relevance score), not a cosine similarity. With `RERANK_MODEL` set, the top `k × 4` fused hits go through
 the gateway's `/rerank` endpoint; if that call fails, the fused order is used.
+
+**Streaming.** `POST /ask/stream` starts the turn as a server-side task and returns server-sent events: the search
+queries, the agent's answer token by token, and finally the same JSON `POST /ask` returns. The task is not tied to the
+HTTP connection: if the browser goes away (a source page, a reload) the answer is still finished, saved and tidied, and
+`GET /users/{user}/conversations/{id}/stream` re-attaches to it, replaying the events so far and then following live.
+`POST /ask` runs the same task and only waits for the result.
 
 This verifies *that a cited passage was really retrieved*, not that each sentence is entailed by it; claim-level
 checking (an NLI or LLM-judge pass) is a natural next step.
@@ -331,16 +340,28 @@ Chunk size, top-k and compaction thresholds are constants in `app/config.py`.
 | Method | Path | Description |
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; `409` if that chat is already answering |
+| `POST` | `/ask/stream` | Same body; `text/event-stream` of the events below, ending with `done` or `error`; same `404`/`409` |
 | `POST` | `/ingest` | `{text, source, metadata?}` with `Authorization: Bearer $INGEST_KEY` → `{chunks}` |
 | `GET` | `/search?q=&k=&source=` | Retrieval only (hybrid, reranked if enabled), no LLM — useful for tuning chunking; `source` (repeatable) filters by document |
 | `GET` | `/documents/{doc_id}` | Full text and metadata of a source |
 | `DELETE` | `/documents/{doc_id}` | Removes a source (chunks and full text), same Bearer key as `/ingest` → `204`; `404` if unknown |
 | `GET` | `/users/{user}/conversations` | Conversation list (`pending` while answering) |
 | `GET` | `/users/{user}/conversations/{id}` | Messages with their sources |
+| `GET` | `/users/{user}/conversations/{id}/stream` | Re-attach: replays the answer in progress, then follows it; if none is running, sends the stored reply as `done` |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent-side state: compaction summary and kept messages |
 | `DELETE` | `/users/{user}/conversations/{id}` | Deletes a conversation: history and agent state (`204`; `404` if not that user's, `409` while answering) |
 | `GET` | `/memories/{user}` | What mem0 remembers about a user |
 | `DELETE` | `/memories/{user}` | Forgets a user: deletes their mem0 memories (`204`) |
+
+Stream events (`event: <name>` and a JSON `data:` line):
+
+| Event | Data | Meaning |
+| --- | --- | --- |
+| `status` | `{stage: "start", thread_id}` or `{stage: "search", query}` | Turn started; the agent is searching |
+| `token` | `{text}` | Next piece of the agent's answer (the gate and compaction are not streamed) |
+| `reset` | `{}` | The agent called a tool: drop the text streamed so far, it was not the answer |
+| `done` | as `POST /ask` | Final answer; replaces the streamed text, whose `[source]` brackets are not yet checked |
+| `error` | `{detail}` | The answer could not be generated |
 
 ## Project structure
 
@@ -376,7 +397,8 @@ uvx ruff check . && uvx ruff format --check .
 
 - **Login is not authentication.** The username only separates chat lists and memory; anyone who knows a name can
   read and delete that user's chats and memories. Put real auth in front before exposing it beyond localhost.
-- **Single process.** In-flight state (`active`, background tasks) lives in memory; run one uvicorn worker.
+- **Single process.** In-flight state (answers being generated with their stream events, background tasks) lives in
+  memory; run one uvicorn worker.
 - At shutdown, background mem0 writes get 10 seconds to finish; whatever is still running then is dropped (and
   logged), and a crash loses them too. A job queue (arq, Celery) would make them durable.
 - The regex sentence splitter can break on abbreviations ("Dr. Smith"); swap in pysbd/nltk if that matters.
