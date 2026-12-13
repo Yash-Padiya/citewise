@@ -11,6 +11,8 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 ## Features
 
 - **Agentic retrieval** — a LangGraph agent decides whether to search, with which query, and how many times.
+- **Hybrid search** — dense embeddings plus a BM25-style lexical vector, fused by Qdrant, so exact terms such as form
+  numbers and product names are found too; an optional reranker reorders the hits.
 - **Verified, passage-level citations** — the agent cites the exact passage it used (`[leave-policy.md#3]`), and every
   citation is matched against the passages the tool actually returned in that conversation; matches become numbered
   links, citations of anything that wasn't retrieved are marked `[?]` with a warning.
@@ -22,16 +24,16 @@ passage it came from. Citations that don't match a retrieved passage are flagged
   background), plus long-term per-user memory with mem0 that carries across conversations.
 - **Fully async, non-blocking chats** — several conversations generate in parallel; the sidebar shows pending and
   unread chats; leaving for a source page and coming back resumes where you were, even mid-answer.
-- **Model-agnostic** — the app only knows two aliases, `chat` and `embedding`. Swap providers in `litellm.yaml`
+- **Model-agnostic** — the app only knows two aliases, `chat` and `embedding` (plus an optional `rerank`). Swap providers in `litellm.yaml`
   (DeepSeek, OpenAI, Anthropic, Gemini, local Ollama, …) without touching code.
-- **Small and readable** — about 800 lines of Python, no frontend build step, `msgspec` instead of pydantic for the API.
+- **Small and readable** — under 1,000 lines of Python, no frontend build step, `msgspec` instead of pydantic for the API.
 
 ## Tech stack
 
 | Layer | Choice | Why |
 | --- | --- | --- |
 | Agent orchestration | [LangGraph](https://github.com/langchain-ai/langgraph) | Explicit state graph, tool loop, async SQLite checkpointer |
-| Vector database | [Qdrant](https://qdrant.tech) | Fast cosine search; also stores full documents (vector-less collection) |
+| Vector database | [Qdrant](https://qdrant.tech) | Hybrid dense + sparse search with RRF fusion; also stores full documents (vector-less collection) |
 | Model gateway | [LiteLLM](https://github.com/BerriAI/litellm) proxy | One OpenAI-compatible endpoint for every model; providers swap in config |
 | Chat model (default) | DeepSeek (`deepseek-flash`) | Strong tool calling at low cost; replace with any LiteLLM model |
 | Embeddings (default) | [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) via [Ollama](https://ollama.com) | Small multilingual model that runs locally |
@@ -77,6 +79,13 @@ flowchart LR
 6. **Tidy** — after the response, a background task compacts long histories (keeps the last 2 turns verbatim,
    summarises the rest) and prunes old checkpoints. A new question on the same chat waits for it.
 
+**Retrieval.** Each chunk has two vectors: a dense embedding (meaning) and a sparse lexical vector (exact words).
+The sparse side needs no model: words are case- and accent-folded (`İzin`, `izin` and `IZIN` match, `sirket` finds
+`şirket`), hashed to indices and weighted BM25-style, and Qdrant applies IDF over the collection. A search runs both
+and fuses the two rankings with Reciprocal Rank Fusion, so `score` in the results is a rank-based fusion score (or the
+reranker's relevance score), not a cosine similarity. With `RERANK_MODEL` set, the top `k × 4` fused hits go through
+the gateway's `/rerank` endpoint; if that call fails, the fused order is used.
+
 This verifies *that a cited passage was really retrieved*, not that each sentence is entailed by it; claim-level
 checking (an NLI or LLM-judge pass) is a natural next step.
 
@@ -107,13 +116,21 @@ Try: *"How many vacation days do new employees get?"* or *"What should I do if m
 
 ## Use your own documents
 
-1. Put `.md`, `.txt` or `.json` files in a folder and run `uv run --env-file .env python -m scripts.ingest <folder>`.
+1. Put `.md`, `.txt`, `.pdf`, `.docx` or `.json` files in a folder and run
+   `uv run --env-file .env python -m scripts.ingest <folder>`.
    The relative path becomes the source name the agent cites; the first `# heading` becomes the title.
+   PDF and DOCX text is extracted by the script and stored as plain text, so highlights point into that text; the
+   title comes from the document properties, else the first heading (DOCX), else the file name. PDFs without a text
+   layer (scans) are skipped with a message: OCR them first.
    A `.json` file is sent as-is and can carry any metadata:
    ```json
    {"source": "contracts/acme-2026.md", "text": "…", "metadata": {"title": "Acme MSA", "signed": "2026-03-01"}}
    ```
-   Re-ingesting the same `source` overwrites it (ids are derived from the source name).
+   Re-ingesting the same `source` replaces it, including chunks the new version no longer has (ids are derived from
+   the source name). To remove one, `DELETE /documents/{doc_id}` with the ingest key (`doc_id` is in `/search` results):
+   ```bash
+   curl -X DELETE -H "Authorization: Bearer $INGEST_KEY" http://localhost:8000/documents/<doc_id>
+   ```
 2. Set `KB_TOPIC` in `.env` to one line describing the documents — the gate and the system prompt use it.
 3. Edit the four example questions in `app/static/index.html`.
 4. To remove the sample data, delete the Qdrant volume: `docker compose down -v`.
@@ -129,6 +146,10 @@ Try: *"How many vacation days do new employees get?"* or *"What should I do if m
 
 If you change the embedding model, set `EMBED_DIM` to its vector size, set `EMBED_QUERY_PREFIX` (empty for models
 that don't use an instruction prefix), and re-ingest.
+
+**Upgrading from a version without hybrid search:** the chunk collection now has named dense and sparse vectors. The
+API refuses to start on an old collection (or one with a different `EMBED_DIM`) and says so. Set `COLLECTION` to a new
+name and re-ingest, or start empty with `docker compose down -v`, which also deletes mem0's memories.
 
 ## Long-term memory (mem0)
 
@@ -257,12 +278,15 @@ For your own documents, write a JSONL file with the same fields, one question pe
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `LITELLM_MASTER_KEY` | — (required) | Shared secret between the app and the gateway |
-| `INGEST_KEY` | — | Bearer token for `POST /ingest`; empty keeps ingestion closed |
+| `INGEST_KEY` | — | Bearer token for `POST /ingest` and `DELETE /documents/{id}`; empty keeps both closed |
 | `DEEPSEEK_API_KEY` | — | Provider key used by `litellm.yaml` |
 | `KB_TOPIC` | Northwind Labs handbook | One-line description of the knowledge base |
 | `CHAT_MODEL` / `GATE_MODEL` | `chat` / `chat` | Gateway aliases for the agent and the gate |
 | `EMBED_MODEL` / `EMBED_DIM` | `embedding` / `1024` | Embedding alias and vector size |
 | `EMBED_QUERY_PREFIX` | Qwen3 instruction | Prepended to search queries only |
+| `EMBED_BATCH` | `64` | Chunks per embeddings request while ingesting |
+| `RERANK_MODEL` | — (off) | Gateway alias of a reranker (example in `litellm.yaml`) |
+| `COLLECTION` | `docs` | Qdrant collection for chunks |
 | `LITELLM_URL` / `QDRANT_URL` | `localhost:4000` / `localhost:6333` | Service locations |
 | `DB_PATH` | `app.db` | SQLite file for chat history and checkpoints |
 | `MEM0_DIR` | `.mem0` | mem0's local history database and config file |
@@ -275,8 +299,9 @@ Chunk size, top-k and compaction thresholds are constants in `app/config.py`.
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; `409` if that chat is already answering |
 | `POST` | `/ingest` | `{text, source, metadata?}` with `Authorization: Bearer $INGEST_KEY` → `{chunks}` |
-| `GET` | `/search?q=&k=` | Retrieval only, no LLM — useful for tuning chunking |
+| `GET` | `/search?q=&k=` | Retrieval only (hybrid, reranked if enabled), no LLM — useful for tuning chunking |
 | `GET` | `/documents/{doc_id}` | Full text and metadata of a source |
+| `DELETE` | `/documents/{doc_id}` | Removes a source (chunks and full text), same Bearer key as `/ingest` → `204`; `404` if unknown |
 | `GET` | `/users/{user}/conversations` | Conversation list (`pending` while answering) |
 | `GET` | `/users/{user}/conversations/{id}` | Messages with their sources |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent-side state: compaction summary and kept messages |
@@ -290,13 +315,13 @@ app/
   agent.py        LangGraph graph: gate → recall → agent ⇄ tools → remember; prompts; compaction
   citations.py    citation matching and numbering
   chunking.py     sentence-based chunking with character offsets
-  vectorstore.py  Qdrant: chunk vectors + full documents
+  vectorstore.py  Qdrant: hybrid (dense + sparse) chunk search, optional rerank, full documents
   memory.py       mem0 long-term memory on the same gateway and Qdrant
-  llm.py          chat and embedding clients for the gateway
+  llm.py          chat, embedding and rerank clients for the gateway
   history.py      SQLite chat history for the UI
   config.py       settings from environment variables
   static/         chat page, source page, shared theme
-scripts/ingest.py index a folder through POST /ingest
+scripts/ingest.py index a folder (.md, .txt, .pdf, .docx, .json) through POST /ingest
 scripts/eval.py   score retrieval and answers against a golden set
 data/sample/      fictional employee handbook used by the demo
 data/eval/        golden questions for the sample handbook
@@ -318,6 +343,8 @@ uvx ruff check . && uvx ruff format --check .
 - **Single process.** In-flight state (`active`, background tasks) lives in memory; run one uvicorn worker.
 - A background mem0 write still running at shutdown is lost.
 - The regex sentence splitter can break on abbreviations ("Dr. Smith"); swap in pysbd/nltk if that matters.
+- Lexical matching has no stemming: inflected forms (Turkish suffixes, English plurals) only match via the dense vector.
+- PDF extraction is text-only: no OCR, and multi-column layouts or tables can come out in a jumbled order.
 - Reasoning models may reject a forced `tool_choice`, so the gate uses JSON mode.
 
 ## License
