@@ -103,12 +103,16 @@ def source_page(doc_id: uuid.UUID) -> FileResponse:
     return FileResponse(STATIC / "document.html")
 
 
-@app.post("/ingest")
-async def ingest(request: Request) -> Response:
+def require_ingest_key(request: Request) -> None:
     # Writing to (and overwriting) the knowledge base needs the key; with no key configured it stays closed
     key = request.headers.get("authorization", "").removeprefix("Bearer ").encode()
     if not config.INGEST_KEY or not secrets.compare_digest(key, config.INGEST_KEY.encode()):
         raise HTTPException(401, "Invalid ingest key")
+
+
+@app.post("/ingest")
+async def ingest(request: Request) -> Response:
+    require_ingest_key(request)
     body = await decode(request, IngestIn)
     count = await vectorstore.add_document(body.text, body.source, body.metadata)
     return to_json({"chunks": count})
@@ -183,6 +187,14 @@ async def document(doc_id: uuid.UUID) -> Response:
     if doc is None:
         raise HTTPException(404, "Document not found")
     return to_json(doc)
+
+
+@app.delete("/documents/{doc_id}", status_code=204)
+async def delete_document(doc_id: uuid.UUID, request: Request) -> Response:
+    require_ingest_key(request)
+    if not await vectorstore.delete_document(str(doc_id)):
+        raise HTTPException(404, "Document not found")
+    return Response(status_code=204)
 
 
 @app.get("/memories/{user_id}")

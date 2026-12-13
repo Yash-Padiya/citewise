@@ -4,9 +4,11 @@ Usage:
     uv run --env-file .env python -m scripts.ingest data/sample \\
         [--url http://localhost:8000] [--glob "**/*"] [--key KEY]
 
-.md/.markdown/.txt files are sent as text; .json files must already be an
-ingest body ({"text", "source", "metadata"?}). The API requires a Bearer key:
-pass --key or set INGEST_KEY (the .env file above provides it).
+.md/.markdown/.txt files are sent as text; .pdf/.docx text is extracted here and
+sent the same way (the server stores the extracted text, so highlights point into
+it); .json files must already be an ingest body ({"text", "source", "metadata"?}).
+The API requires a Bearer key: pass --key or set INGEST_KEY (the .env file above
+provides it).
 """
 
 import argparse
@@ -18,6 +20,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import docx
+from docx.table import Table
+from pypdf import PdfReader
+
 TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
 _H1 = re.compile(r"^# +(.+?)\s*$", re.MULTILINE)
 
@@ -28,9 +34,46 @@ def title_of(text: str, stem: str) -> str:
     return m.group(1) if m else stem
 
 
+class Skip(Exception):
+    """A supported file that has nothing to index; reported, but not counted as a failure."""
+
+
+# ponytail: plain text only; layout (columns, tables in PDFs), images and scanned pages are lost or skipped
+def pdf_text(path: Path) -> tuple[str, str | None]:
+    reader = PdfReader(path)
+    text = "\n\n".join(page.extract_text() or "" for page in reader.pages)
+    return text, reader.metadata.title if reader.metadata else None
+
+
+def docx_text(path: Path) -> tuple[str, str | None]:
+    document = docx.Document(str(path))
+    blocks, heading = [], None
+    for block in document.iter_inner_content():  # paragraphs and tables in document order
+        if isinstance(block, Table):
+            blocks += [" | ".join(cell.text for cell in row.cells) for row in block.rows]
+        elif block.text.strip():
+            blocks.append(block.text)
+            style = block.style.name if block.style else ""
+            if heading is None and (style == "Title" or style.startswith("Heading")):
+                heading = block.text.strip()
+    return "\n\n".join(blocks), document.core_properties.title or heading
+
+
+EXTRACTORS = {".pdf": pdf_text, ".docx": docx_text}
+
+
 def build_body(path: Path, root: Path) -> dict | None:
-    """Ingest body for one file; None if the file is empty or not a supported type."""
+    """Ingest body for one file; None if the file is empty or not a supported type, Skip if no text can be extracted."""
     suffix = path.suffix.lower()
+    source = path.relative_to(root).as_posix()
+    if suffix in EXTRACTORS:
+        try:
+            text, title = EXTRACTORS[suffix](path)
+        except Exception as e:  # pypdf and python-docx raise their own error types for damaged/encrypted files
+            raise ValueError(f"cannot read {suffix[1:].upper()}: {e}") from e
+        if not text.strip():
+            raise Skip("no extractable text" + (" (scanned? run OCR on it first)" if suffix == ".pdf" else ""))
+        return {"text": text, "source": source, "metadata": {"title": (title or "").strip() or path.stem}}
     if suffix not in TEXT_SUFFIXES | {".json"}:
         return None
     raw = path.read_text(encoding="utf-8")
@@ -41,11 +84,7 @@ def build_body(path: Path, root: Path) -> dict | None:
         if not isinstance(body, dict) or not {"text", "source"} <= body.keys():
             raise ValueError("JSON file needs 'text' and 'source' keys")
         return body
-    return {
-        "text": raw,
-        "source": path.relative_to(root).as_posix(),
-        "metadata": {"title": title_of(raw, path.stem)},
-    }
+    return {"text": raw, "source": source, "metadata": {"title": title_of(raw, path.stem)}}
 
 
 def post(url: str, key: str, body: dict) -> dict:
@@ -78,6 +117,8 @@ def main() -> int:
             if body is None:
                 continue
             chunks = post(url, args.key, body)["chunks"]
+        except Skip as e:
+            print(f"skip {name}: {e}")
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 print(f"FAIL {name}: unauthorized: INGEST_KEY does not match the server's")

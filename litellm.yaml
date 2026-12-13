@@ -1,4 +1,4 @@
-# The app only talks to two aliases: "chat" and "embedding".
+# The app only talks to two aliases: "chat" and "embedding" (plus "rerank" if you turn the reranker on).
 # Swap providers here (any LiteLLM provider: openai/, anthropic/, gemini/, ollama/, ...); the code never changes.
 model_list:
   - model_name: chat
@@ -17,6 +17,16 @@ model_list:
     model_info:
       mode: embedding
       output_vector_size: 1024  # must match EMBED_DIM
+
+  # Optional reranker, used only when RERANK_MODEL=rerank is set in .env:
+  # - model_name: rerank
+  #   litellm_params:
+  #     model: cohere/rerank-v3.5
+  #     api_key: os.environ/COHERE_API_KEY  # also pass it to the litellm service in docker-compose.yml
+  #   # Self-hosted alternative (vllm serve BAAI/bge-reranker-v2-m3 --port 8001):
+  #   # litellm_params:
+  #   #   model: hosted_vllm/BAAI/bge-reranker-v2-m3
+  #   #   api_base: http://host.docker.internal:8001
 
 litellm_settings:
   drop_params: true  # silently drop parameters a provider doesn't support (e.g. `dimensions` for Ollama)

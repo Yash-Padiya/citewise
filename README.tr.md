@@ -12,6 +12,8 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
 
 - **Agentic arama** — LangGraph agent'ı aramaya gerek olup olmadığına, hangi sorguyla ve kaç kez arayacağına kendisi
   karar verir.
+- **Hibrit arama** — dense embedding'lere BM25 tarzı sözcüksel bir vektör eşlik eder, Qdrant ikisini birleştirir; form
+  numarası, ürün adı gibi birebir terimler de bulunur. İstenirse bir reranker sonuçları yeniden sıralar.
 - **Doğrulanan atıflar** — cevaptaki her `[kaynak]`, o sohbette aracın gerçekten getirdiği pasajlarla karşılaştırılır;
   eşleşenler numaralı linke dönüşür, eşleşmeyenler `[?]` ve uyarıyla gösterilir.
 - **Kaynak görüntüleyici** — her atıf belgenin tamamını açar ve alıntılanan pasajı vurgular (parçalar orijinal metnin
@@ -22,16 +24,16 @@ cevaplar al. Getirilen bir pasajla eşleşmeyen atıflar gerçekmiş gibi göste
   kullanıcı başına uzun vadeli hafıza sohbetler arasında taşınır.
 - **Tamamen async, birbirini beklemeyen sohbetler** — birden çok sohbet paralel cevaplanır; kenar çubuğu bekleyen ve
   okunmamış sohbetleri gösterir; kaynak sayfasına gidip dönünce, cevap üretilirken bile kaldığın yerden devam edersin.
-- **Modelden bağımsız** — uygulama yalnızca `chat` ve `embedding` takma adlarını bilir. Sağlayıcıyı `litellm.yaml`'da
+- **Modelden bağımsız** — uygulama yalnızca `chat` ve `embedding` takma adlarını (bir de isteğe bağlı `rerank`'i) bilir. Sağlayıcıyı `litellm.yaml`'da
   değiştirirsin (DeepSeek, OpenAI, Anthropic, Gemini, yerel Ollama…), kod değişmez.
-- **Küçük ve okunur** — yaklaşık 800 satır Python, frontend derleme adımı yok, API'de pydantic yerine `msgspec`.
+- **Küçük ve okunur** — 1.000 satırdan az Python, frontend derleme adımı yok, API'de pydantic yerine `msgspec`.
 
 ## Kullanılan teknolojiler
 
 | Katman | Seçim | Neden |
 | --- | --- | --- |
 | Agent orkestrasyonu | [LangGraph](https://github.com/langchain-ai/langgraph) | Açık state grafı, araç döngüsü, async SQLite checkpointer |
-| Vektör veritabanı | [Qdrant](https://qdrant.tech) | Hızlı cosine arama; tam metinleri de saklar (vektörsüz koleksiyon) |
+| Vektör veritabanı | [Qdrant](https://qdrant.tech) | RRF ile birleştirilen hibrit dense + sparse arama; tam metinleri de saklar (vektörsüz koleksiyon) |
 | Model gateway | [LiteLLM](https://github.com/BerriAI/litellm) proxy | Tüm modeller için tek OpenAI uyumlu uç; sağlayıcı ayardan değişir |
 | Sohbet modeli (varsayılan) | DeepSeek (`deepseek-flash`) | Düşük maliyetle güçlü tool calling; herhangi bir LiteLLM modeliyle değişir |
 | Embedding (varsayılan) | [Ollama](https://ollama.com) üzerinden [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | Yerelde çalışan küçük, çok dilli model |
@@ -72,6 +74,14 @@ flowchart LR
 6. **Toparlama** — cevaptan sonra arka plandaki bir görev uzun geçmişi sıkıştırır (son 2 tur aynen kalır, gerisi
    özetlenir) ve eski checkpoint'leri siler. Aynı sohbete gelen yeni soru bunun bitmesini bekler.
 
+**Arama.** Her parçanın iki vektörü var: anlamı taşıyan bir dense embedding ve birebir kelimeleri taşıyan sparse
+(sözcüksel) bir vektör. Sparse taraf model istemez: kelimeler büyük/küçük harf ve aksanlardan arındırılır (`İzin`,
+`izin` ve `IZIN` eşleşir, `sirket` de `şirket`'i bulur), indekslere hash'lenir ve BM25 tarzı ağırlıklandırılır; IDF'yi
+koleksiyon genelinde Qdrant uygular. Arama ikisini de çalıştırıp iki sıralamayı Reciprocal Rank Fusion ile birleştirir;
+bu yüzden sonuçlardaki `score` cosine benzerliği değil, sıraya dayalı bir birleşim skorudur (ya da reranker'ın
+skoru). `RERANK_MODEL` ayarlıysa birleşik ilk `k × 4` sonuç gateway'in `/rerank` ucundan geçer; bu çağrı hata verirse
+birleşik sıra kullanılır.
+
 Bu, *atıf yapılan belgenin gerçekten getirildiğini* doğrular; her cümlenin o belgede geçtiğini değil. Cümle
 düzeyinde kontrol (NLI ya da LLM-hakem) doğal bir sonraki adım.
 
@@ -103,13 +113,21 @@ agent kullanıcının dilinde cevap verir.
 
 ## Kendi belgelerinle kullan
 
-1. `.md`, `.txt` ya da `.json` dosyalarını bir klasöre koy ve
+1. `.md`, `.txt`, `.pdf`, `.docx` ya da `.json` dosyalarını bir klasöre koy ve
    `uv run --env-file .env python -m scripts.ingest <klasör>` çalıştır. Göreli dosya yolu agent'ın atıf yaptığı kaynak
-   adı olur; ilk `# başlık` da başlık olur. `.json` dosyası olduğu gibi gönderilir ve istediğin metadata'yı taşıyabilir:
+   adı olur; ilk `# başlık` da başlık olur. PDF ve DOCX metnini script çıkarır ve düz metin olarak saklanır, vurgular da
+   bu metne işaret eder; başlık belge özelliklerinden, yoksa ilk başlıktan (DOCX), o da yoksa dosya adından gelir. Metin
+   katmanı olmayan (taranmış) PDF'ler bir mesajla atlanır: önce OCR'dan geçir.
+   `.json` dosyası olduğu gibi gönderilir ve istediğin metadata'yı taşıyabilir:
    ```json
    {"source": "sozlesmeler/acme-2026.md", "text": "…", "metadata": {"title": "Acme Sözleşmesi", "imza": "2026-03-01"}}
    ```
-   Aynı `source` tekrar yüklenirse üzerine yazılır (kimlikler kaynak adından türetilir).
+   Aynı `source` tekrar yüklenirse yenisiyle değiştirilir; yeni sürümde artık olmayan parçalar da silinir (kimlikler
+   kaynak adından türetilir). Bir belgeyi kaldırmak için yükleme anahtarıyla `DELETE /documents/{doc_id}` çağır
+   (`doc_id` `/search` sonuçlarında var):
+   ```bash
+   curl -X DELETE -H "Authorization: Bearer $INGEST_KEY" http://localhost:8000/documents/<doc_id>
+   ```
 2. `.env` içinde `KB_TOPIC`'i belgeleri anlatan tek bir satıra çevir — kapı ve system prompt bunu kullanır.
 3. `app/static/index.html` içindeki dört örnek soruyu düzenle.
 4. Örnek veriyi silmek için Qdrant volume'ünü sil: `docker compose down -v`.
@@ -125,6 +143,10 @@ agent kullanıcının dilinde cevap verir.
 
 Embedding modelini değiştirirsen `EMBED_DIM`'i yeni vektör boyutuna, `EMBED_QUERY_PREFIX`'i de modele göre ayarla
 (talimat öneki kullanmayan modellerde boş bırak) ve belgeleri yeniden yükle.
+
+**Hibrit aramadan önceki bir sürümden geçiyorsan:** parça koleksiyonunda artık adlandırılmış dense ve sparse vektörler
+var. API eski bir koleksiyonla (ya da `EMBED_DIM`'i farklı olanla) açılmaz ve nedenini söyler. `COLLECTION`'a yeni bir
+ad verip belgeleri yeniden yükle ya da `docker compose down -v` ile sıfırdan başla; bu mem0 hafızasını da siler.
 
 ## Uzun vadeli hafıza (mem0)
 
@@ -208,12 +230,15 @@ kendi sorularınla ölç.
 | Değişken | Varsayılan | Amaç |
 | --- | --- | --- |
 | `LITELLM_MASTER_KEY` | — (zorunlu) | Uygulama ile gateway arasındaki ortak anahtar |
-| `INGEST_KEY` | — | `POST /ingest` için Bearer anahtarı; boşsa yükleme kapalı |
+| `INGEST_KEY` | — | `POST /ingest` ve `DELETE /documents/{id}` için Bearer anahtarı; boşsa ikisi de kapalı |
 | `DEEPSEEK_API_KEY` | — | `litellm.yaml`'ın kullandığı sağlayıcı anahtarı |
 | `KB_TOPIC` | Northwind Labs el kitabı | Bilgi tabanının tek satırlık tanımı |
 | `CHAT_MODEL` / `GATE_MODEL` | `chat` / `chat` | Agent ve kapı için gateway takma adları |
 | `EMBED_MODEL` / `EMBED_DIM` | `embedding` / `1024` | Embedding takma adı ve vektör boyutu |
 | `EMBED_QUERY_PREFIX` | Qwen3 talimatı | Yalnızca arama sorgularının başına eklenir |
+| `EMBED_BATCH` | `64` | Yükleme sırasında embedding isteği başına parça sayısı |
+| `RERANK_MODEL` | — (kapalı) | Reranker'ın gateway takma adı (örneği `litellm.yaml`'da) |
+| `COLLECTION` | `docs` | Parçaların tutulduğu Qdrant koleksiyonu |
 | `LITELLM_URL` / `QDRANT_URL` | `localhost:4000` / `localhost:6333` | Servis adresleri |
 | `DB_PATH` | `app.db` | Sohbet geçmişi ve checkpoint'ler için SQLite dosyası |
 | `MEM0_DIR` | `.mem0` | mem0'ın yerel geçmiş veritabanı ve ayar dosyası |
@@ -226,8 +251,9 @@ Parça boyutu, top-k ve sıkıştırma eşikleri `app/config.py` içinde sabitti
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; o sohbet zaten cevaplanıyorsa `409` |
 | `POST` | `/ingest` | `Authorization: Bearer $INGEST_KEY` ile `{text, source, metadata?}` → `{chunks}` |
-| `GET` | `/search?q=&k=` | Yalnızca arama, LLM yok — parçalamayı ayarlamak için |
+| `GET` | `/search?q=&k=` | Yalnızca arama (hibrit, açıksa rerank'li), LLM yok — parçalamayı ayarlamak için |
 | `GET` | `/documents/{doc_id}` | Bir kaynağın tam metni ve metadata'sı |
+| `DELETE` | `/documents/{doc_id}` | Bir kaynağı (parçaları ve tam metniyle) siler, `/ingest` ile aynı Bearer anahtarı → `204`; bilinmiyorsa `404` |
 | `GET` | `/users/{user}/conversations` | Sohbet listesi (cevaplanırken `pending`) |
 | `GET` | `/users/{user}/conversations/{id}` | Kaynaklarıyla birlikte mesajlar |
 | `GET` | `/users/{user}/conversations/{id}/state` | Agent tarafındaki state: sıkıştırma özeti ve tutulan mesajlar |
@@ -241,13 +267,13 @@ app/
   agent.py        LangGraph grafı: gate → recall → agent ⇄ tools → remember; istemler; sıkıştırma
   citations.py    atıf eşleme ve numaralandırma (kendi testiyle)
   chunking.py     karakter konumlu, cümle bazlı parçalama (kendi testiyle)
-  vectorstore.py  Qdrant: parça vektörleri + tam belgeler
+  vectorstore.py  Qdrant: hibrit (dense + sparse) parça araması, isteğe bağlı rerank, tam belgeler
   memory.py       aynı gateway ve Qdrant üzerinde mem0 uzun vadeli hafıza
-  llm.py          gateway için sohbet ve embedding istemcileri
+  llm.py          gateway için sohbet, embedding ve rerank istemcileri
   history.py      arayüz için SQLite sohbet geçmişi
   config.py       ortam değişkenlerinden ayarlar
   static/         sohbet sayfası, kaynak sayfası, ortak tema
-scripts/ingest.py bir klasörü POST /ingest ile yükler
+scripts/ingest.py bir klasörü (.md, .txt, .pdf, .docx, .json) POST /ingest ile yükler
 data/sample/      demoda kullanılan kurgusal çalışan el kitabı
 litellm.yaml      takma adlar → sağlayıcılar
 docker-compose.yml Qdrant + LiteLLM
@@ -267,6 +293,9 @@ uvx ruff check . && uvx ruff format --check .
 - **Tek süreç.** Devam eden işlerin durumu (`active`, arka plan görevleri) bellekte; tek uvicorn worker'ı çalıştır.
 - Kapanış anında hâlâ süren bir mem0 yazımı kaybolur.
 - Regex cümle bölücü kısaltmalarda ("Dr. Smith") yanlış bölebilir; önemliyse pysbd/nltk kullan.
+- Sözcüksel eşleşmede kök bulma (stemming) yok: çekimli biçimler (Türkçe ekler, İngilizce çoğullar) yalnızca dense
+  vektör üzerinden eşleşir.
+- PDF'den yalnızca metin çıkarılır: OCR yok; çok sütunlu sayfalar ya da tablolar karışık sırada çıkabilir.
 - Akıl yürüten (reasoning) modeller zorunlu `tool_choice`'u reddedebildiği için kapı JSON modu kullanır.
 
 ## Lisans

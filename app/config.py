@@ -7,6 +7,7 @@ CHAT_MODEL = os.getenv("CHAT_MODEL", "chat")
 GATE_MODEL = os.getenv("GATE_MODEL", CHAT_MODEL)  # yes/no relevance check: a cheap, fast model is enough
 EMBED_MODEL = os.getenv("EMBED_MODEL", "embedding")
 EMBED_DIM = int(os.getenv("EMBED_DIM", "1024"))  # Qwen3-Embedding-0.6B
+EMBED_BATCH = int(os.getenv("EMBED_BATCH", "64"))  # chunks per embeddings request while ingesting
 # Prepended to search queries only. Qwen3-Embedding expects it; set to "" for models that don't.
 EMBED_QUERY_PREFIX = os.getenv(
     "EMBED_QUERY_PREFIX", "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
@@ -19,6 +20,10 @@ QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 COLLECTION = os.getenv("COLLECTION", "docs")
 DB_PATH = os.getenv("DB_PATH", "app.db")  # chat history + LangGraph checkpoints
 INGEST_KEY = os.getenv("INGEST_KEY")  # Bearer token for POST /ingest; unset = ingest disabled
+
+# Optional gateway alias of a reranker (litellm.yaml); empty = off. It reorders RERANK_CANDIDATES × k fused hits.
+RERANK_MODEL = os.getenv("RERANK_MODEL", "")
+RERANK_CANDIDATES = 4
 
 CHUNK_SIZE = 800
 TOP_K = 4
