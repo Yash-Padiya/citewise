@@ -299,7 +299,7 @@ Chunk size, top-k and compaction thresholds are constants in `app/config.py`.
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; `409` if that chat is already answering |
 | `POST` | `/ingest` | `{text, source, metadata?}` with `Authorization: Bearer $INGEST_KEY` → `{chunks}` |
-| `GET` | `/search?q=&k=` | Retrieval only (hybrid, reranked if enabled), no LLM — useful for tuning chunking |
+| `GET` | `/search?q=&k=&source=` | Retrieval only (hybrid, reranked if enabled), no LLM — useful for tuning chunking; `source` (repeatable) filters by document |
 | `GET` | `/documents/{doc_id}` | Full text and metadata of a source |
 | `DELETE` | `/documents/{doc_id}` | Removes a source (chunks and full text), same Bearer key as `/ingest` → `204`; `404` if unknown |
 | `GET` | `/users/{user}/conversations` | Conversation list (`pending` while answering) |

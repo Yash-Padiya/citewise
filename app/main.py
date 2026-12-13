@@ -119,9 +119,13 @@ async def ingest(request: Request) -> Response:
 
 
 @app.get("/search")
-async def search(q: Annotated[str, Query(min_length=1)], k: Annotated[int, Query(ge=1, le=20)] = 4) -> Response:
-    # Retrieval only, no LLM: for inspecting chunking and embedding quality
-    return to_json(await vectorstore.search(q, k))
+async def search(
+    q: Annotated[str, Query(min_length=1)],
+    k: Annotated[int, Query(ge=1, le=20)] = 4,
+    source: Annotated[list[str] | None, Query()] = None,
+) -> Response:
+    # Retrieval only, no LLM: for inspecting chunking and embedding quality; ?source=a.md&source=b.md filters
+    return to_json(await vectorstore.search(q, k, sources=source))
 
 
 @app.post("/ask")

@@ -305,7 +305,7 @@ Parça boyutu, top-k ve sıkıştırma eşikleri `app/config.py` içinde sabitti
 | --- | --- | --- |
 | `POST` | `/ask` | `{question, user_id, thread_id?}` → `{answer, sources, unverified, thread_id, relevant}`; o sohbet zaten cevaplanıyorsa `409` |
 | `POST` | `/ingest` | `Authorization: Bearer $INGEST_KEY` ile `{text, source, metadata?}` → `{chunks}` |
-| `GET` | `/search?q=&k=` | Yalnızca arama (hibrit, açıksa rerank'li), LLM yok — parçalamayı ayarlamak için |
+| `GET` | `/search?q=&k=&source=` | Yalnızca arama (hibrit, açıksa rerank'li), LLM yok — parçalamayı ayarlamak için; `source` (tekrarlanabilir) belgeye göre filtreler |
 | `GET` | `/documents/{doc_id}` | Bir kaynağın tam metni ve metadata'sı |
 | `DELETE` | `/documents/{doc_id}` | Bir kaynağı (parçaları ve tam metniyle) siler, `/ingest` ile aynı Bearer anahtarı → `204`; bilinmiyorsa `404` |
 | `GET` | `/users/{user}/conversations` | Sohbet listesi (cevaplanırken `pending`) |

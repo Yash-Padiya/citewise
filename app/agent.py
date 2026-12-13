@@ -51,10 +51,12 @@ class State(MessagesState):
 
 # content goes to the LLM; the artifact (raw hits) stays on the ToolMessage for source cards and citation checks
 @tool(response_format="content_and_artifact")
-async def search_docs(query: str) -> tuple[str, list[dict]]:
-    """Semantic search over the knowledge base. Returns the most relevant passages with their source names.
-    Use it for every question that needs facts from the documents."""
-    hits = await vectorstore.search(query)
+async def search_docs(query: str, sources: list[str] | None = None) -> tuple[str, list[dict]]:
+    """Search over the knowledge base. Returns the most relevant passages with their source names.
+    Use it for every question that needs facts from the documents.
+    sources: optional; to search only inside documents you already saw in earlier results, pass their source
+    names without the #number (e.g. ["leave-policy.md"]). Leave it empty otherwise."""
+    hits = await vectorstore.search(query, sources=sources)
     content = "\n\n---\n\n".join(
         f"Source: [{passage_id(h)}]\n" + ", ".join(f"{k}: {v}" for k, v in h["metadata"].items()) + f"\n{h['text']}"
         for h in hits
