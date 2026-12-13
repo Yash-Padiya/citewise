@@ -11,9 +11,10 @@ passage it came from. Citations that don't match a retrieved passage are flagged
 ## Features
 
 - **Agentic retrieval** — a LangGraph agent decides whether to search, with which query, and how many times.
-- **Verified citations** — every `[source]` in an answer is matched against the passages the tool actually returned
-  in that conversation; matches become numbered links, anything else is marked `[?]` with a warning.
-- **Source viewer** — each citation opens the full document with the quoted passage highlighted (chunks are exact
+- **Verified, passage-level citations** — the agent cites the exact passage it used (`[leave-policy.md#3]`), and every
+  citation is matched against the passages the tool actually returned in that conversation; matches become numbered
+  links, citations of anything that wasn't retrieved are marked `[?]` with a warning.
+- **Source viewer** — each citation opens the full document with the cited passage highlighted (chunks are exact
   character slices of the original, so highlighting is precise).
 - **Relevance gate** — a cheap yes/no model call stops off-topic questions before search, the agent and memory run;
   it can be swapped for a dedicated decision model such as Jev or the open-source Clef (see below).
@@ -63,15 +64,20 @@ flowchart LR
 1. **Gate** — the gate model sees the last few messages and returns `{"relevant": true|false}`. Off-topic questions
    get a fixed reply and cost one small call.
 2. **Recall** — mem0 returns what it knows about this user (name, role, preferences) for the system prompt.
-3. **Agent ⇄ tools** — the agent calls `search_docs` as often as it needs. The tool sends text to the model and keeps
-   the raw hits (source, offsets, score) as a LangChain *artifact* on the tool message.
+3. **Agent ⇄ tools** — the agent calls `search_docs` as often as it needs. The tool sends the model each passage under
+   a `Source: [leave-policy.md#3]` line (source name + chunk number) and keeps the raw hits (source, chunk, offsets,
+   score) as a LangChain *artifact* on the tool message.
 4. **Remember** — the question and answer go to mem0 in a background task, so the answer isn't delayed.
-5. **Cite** — `app/citations.py` matches each `[source]` in the answer against the artifacts still in the thread,
-   numbers the matches, and lists the rest as unverified.
+5. **Cite** — `app/citations.py` matches each citation in the answer against the artifacts still in the thread:
+   `[source#n]` must be a chunk that was retrieved; a doc-level `[source]` falls back to that document's best-scoring
+   retrieved chunk. Each cited chunk gets its own number (and source card), so every marker highlights its own
+   passage. Matching tolerates case, a `Source:`/`Kaynak:` prefix, a trailing dot and `[a.md#1; b.md#2]` lists.
+   Brackets that look like citations (a file extension, a path, a `#n` suffix or the prefix) but match nothing are
+   shown as `[?]` and listed as unverified; other bracketed text, code and checkboxes are left alone.
 6. **Tidy** — after the response, a background task compacts long histories (keeps the last 2 turns verbatim,
    summarises the rest) and prunes old checkpoints. A new question on the same chat waits for it.
 
-This verifies *that a cited document was really retrieved*, not that each sentence is entailed by it; claim-level
+This verifies *that a cited passage was really retrieved*, not that each sentence is entailed by it; claim-level
 checking (an NLI or LLM-judge pass) is a natural next step.
 
 ## Quickstart
